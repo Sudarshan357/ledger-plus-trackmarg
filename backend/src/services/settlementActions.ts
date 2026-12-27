@@ -1,20 +1,36 @@
-// The two operations that rewrite what a partnership has agreed its money is: closing the
-// live session, and amending one that was already settled.
+// The operations that change what a partnership has agreed its money is: closing the live
+// session, amending a settled one, and confirming or withdrawing a payment.
 //
-// They live here rather than in a route because each has two callers - performed directly
-// (a single-partner group, where there is nobody to ask) or performed later by the approval
-// that carried it. Both paths must do exactly the same thing, so there is exactly one copy.
+// Each has two callers - performed directly (a single-partner group, where there is nobody to
+// ask) or performed later by the approval that carried it - so there is exactly one copy. Each
+// takes an optional BINDING: the state the approval was made against. If the state has moved,
+// the operation refuses with StaleStateError rather than doing something nobody agreed to.
 import { Prisma } from '@prisma/client';
 import type { LedgerSettlement, LedgerSession } from '@prisma/client';
-import type { DbClient } from '../db/prisma.js';
-import * as ledgerSessionsRepo from '../db/repositories/ledgerSessions.repository.js';
 import * as settlementsRepo from '../db/repositories/settlements.repository.js';
 import * as transactionsRepo from '../db/repositories/transactions.repository.js';
+import * as ledgerSessionsRepo from '../db/repositories/ledgerSessions.repository.js';
 import * as auditLogsRepo from '../db/repositories/auditLogs.repository.js';
+import {
+  lockActiveSession,
+  lockSession,
+  lockSettlement,
+  sessionDigest,
+  setWriteMode,
+} from '../db/ledgerLocks.js';
 import { loadPartners } from './ledgerQueries.js';
-import { computeSettlement, toRupees } from './money.js';
+import {
+  computeSettlement,
+  isStorable,
+  paiseToDecimalString,
+  toRupees,
+  type SettlementComputation,
+} from './money.js';
 import { serializeTransaction } from './serializers.js';
+import { formatDateOnly } from './validation.js';
 import { HttpError } from '../middleware/errorHandler.js';
+
+type Tx = Prisma.TransactionClient;
 
 export interface Actor {
   id: string;
@@ -24,24 +40,38 @@ export interface Actor {
 export interface AmendEntry {
   type: 'received' | 'expense';
   category: string;
+  /// Exact Decimal(14,2) string.
   amount: string;
   date: Date;
   notes: string;
   ownerId: string;
 }
 
-/// Builds the frozen snapshot stored on a settlement. Shared by close and amend so an amended
-/// settlement is shaped exactly like a freshly-closed one.
-async function buildSummary(
-  groupId: string,
-  session: LedgerSession,
-  groupCode: string,
-  closedByName: string,
-  client: DbClient,
-) {
-  const { partners, names } = await loadPartners(groupId, client);
-  const rows = await transactionsRepo.listLive(groupId, session.id, client);
+/// The financial state has changed since the approval was requested.
+export class StaleStateError extends HttpError {
+  constructor(message = 'Something changed after this request was made, so it no longer describes the current figures. Ask again.') {
+    super(409, message, 'APPROVAL_STALE');
+  }
+}
+
+/// The figures a close would freeze, captured when the request is made and shown to the approver.
+export interface CloseCapture {
+  session: LedgerSession;
+  digest: string;
+  computation: SettlementComputation;
+  transactionCount: number;
+}
+
+async function buildSummary(groupId: string, session: LedgerSession, groupCode: string, closedByName: string, tx: Tx) {
+  const { partners, names } = await loadPartners(groupId, tx);
+  const rows = await transactionsRepo.listLive(groupId, session.id, tx);
   const computation = computeSettlement(partners, rows);
+
+  for (const figure of [computation.totalReceived, computation.totalExpense, computation.totalProfit, computation.amount]) {
+    if (!isStorable(figure)) {
+      throw new HttpError(422, 'These totals exceed what a settlement can record.', 'SETTLEMENT_OVERFLOW');
+    }
+  }
 
   return {
     computation,
@@ -57,40 +87,67 @@ async function buildSummary(
       })),
       transactions: rows.map((row) => serializeTransaction(row, names)),
       transactionCount: rows.length,
+      roundingResidualPaise: Number(computation.roundingResidual),
       groupCode,
       closedByName,
     },
   };
 }
 
-/// Closes the live session, freezes its settlement, and opens the next one at zero. The old
-/// session's transactions stay exactly where they are - "fresh" means a new empty period,
-/// never a deletion.
+function figures(computation: SettlementComputation) {
+  return {
+    totalReceived: paiseToDecimalString(computation.totalReceived),
+    totalExpense: paiseToDecimalString(computation.totalExpense),
+    totalProfit: paiseToDecimalString(computation.totalProfit),
+    sharePerPartner: paiseToDecimalString(computation.sharePerPartner),
+    fromUserId: computation.from?.userId ?? null,
+    fromUserName: computation.from?.name ?? '',
+    toUserId: computation.to?.userId ?? null,
+    toUserName: computation.to?.name ?? '',
+    amount: paiseToDecimalString(computation.amount),
+  };
+}
+
+/// Locks the active session and captures what closing it now would settle.
+export async function captureActiveSession(groupId: string, tx: Tx): Promise<CloseCapture> {
+  const session = await lockActiveSession(tx, groupId);
+  const { partners } = await loadPartners(groupId, tx);
+  const rows = await transactionsRepo.listLive(groupId, session.id, tx);
+  return {
+    session,
+    digest: await sessionDigest(tx, session.id),
+    computation: computeSettlement(partners, rows),
+    transactionCount: rows.length,
+  };
+}
+
+/// Closes the live session, freezes its settlement, and opens the next one at zero.
+///
+/// The session row lock is taken first. From that moment no entry can be written to the session
+/// (the database trigger needs the same lock), so the rows read, the digest and the figures all
+/// describe one fixed state - and that state is what is stored.
 export async function closeActiveSession(
   groupId: string,
   groupCode: string,
   actor: Actor,
-  tx: DbClient,
+  tx: Tx,
+  binding?: { sessionId: string; digest: string },
 ): Promise<{ settlement: LedgerSettlement; next: LedgerSession }> {
-  // Lock the active session for this transaction. Two partners acting at the same instant
-  // would otherwise each read the same live session and close it twice.
-  await (tx as Prisma.TransactionClient).$queryRaw`
-    SELECT "id" FROM "ledger"."LedgerSession"
-    WHERE "groupId" = ${groupId} AND "status" = 'active'
-    FOR UPDATE
-  `;
-
-  const active = await ledgerSessionsRepo.findActive(groupId, tx);
-  if (!active) throw new HttpError(409, 'This session has already been settled. Pull to refresh.');
+  const active = await lockActiveSession(tx, groupId);
+  const digest = await sessionDigest(tx, active.id);
+  if (binding && (binding.sessionId !== active.id || binding.digest !== digest)) {
+    throw new StaleStateError(
+      'The entries in this session changed after the request to close it was made. Ask again so your partner approves the current figures.',
+    );
+  }
 
   const { computation, rows, summary } = await buildSummary(groupId, active, groupCode, actor.name, tx);
   if (rows.length === 0) {
-    throw new HttpError(400, 'There is nothing to settle yet - add some entries first.');
+    throw new HttpError(400, 'There is nothing to settle yet - add some entries first.', 'NOTHING_TO_SETTLE');
   }
 
   const closedAt = new Date();
-  const amount = toRupees(computation.amount).toFixed(2);
-
+  const stamped = figures(computation);
   const settlement = await settlementsRepo.create(
     {
       groupId,
@@ -98,18 +155,11 @@ export async function closeActiveSession(
       seq: active.seq,
       startedAt: active.startedAt,
       closedAt,
-      totalReceived: toRupees(computation.totalReceived).toFixed(2),
-      totalExpense: toRupees(computation.totalExpense).toFixed(2),
-      totalProfit: toRupees(computation.totalProfit).toFixed(2),
-      sharePerPartner: toRupees(computation.sharePerPartner).toFixed(2),
-      fromUserId: computation.from?.userId ?? null,
-      fromUserName: computation.from?.name ?? '',
-      toUserId: computation.to?.userId ?? null,
-      toUserName: computation.to?.name ?? '',
-      amount,
-      // Recorded now so a later amendment can always say what the figure started at.
-      originalAmount: amount,
+      ...stamped,
+      originalAmount: stamped.amount,
       summary: summary as unknown as Prisma.InputJsonValue,
+      transactionDigest: digest,
+      sessionVersion: active.version,
       createdById: actor.id,
     },
     tx,
@@ -129,7 +179,10 @@ export async function closeActiveSession(
       details: {
         closedSessionSeq: active.seq,
         newSessionSeq: next.seq,
-        amount: toRupees(computation.amount),
+        sessionVersion: active.version,
+        transactionDigest: digest,
+        transactionCount: rows.length,
+        amount: stamped.amount,
         from: computation.from?.name ?? null,
         to: computation.to?.name ?? null,
       },
@@ -141,24 +194,22 @@ export async function closeActiveSession(
 }
 
 /// Records that the money actually changed hands.
-///
-/// Kept here beside the other two so the direct path (a one-person partnership) and the
-/// approved path run identical code, including the audit entry.
 export async function markSettlementPaid(
   groupId: string,
   settlementId: string,
   actor: Actor,
-  tx: DbClient,
+  tx: Tx,
+  binding?: { version: number },
 ): Promise<LedgerSettlement> {
-  const settlement = await settlementsRepo.findByIdAndGroup(settlementId, groupId, tx);
+  const settlement = await lockSettlement(tx, groupId, settlementId);
   if (!settlement) throw new HttpError(404, 'Settlement not found');
-  if (settlement.paidAt) throw new HttpError(409, 'This settlement is already marked as paid.');
+  if (binding && binding.version !== settlement.version) throw new StaleStateError();
+  if (settlement.paidAt) throw new HttpError(409, 'This settlement is already marked as paid.', 'ALREADY_PAID');
+  if (settlement.amount.isZero()) {
+    throw new HttpError(400, 'This settlement is already square - there is nothing to pay.', 'NOTHING_TO_PAY');
+  }
 
-  const updated = await settlementsRepo.setPaid(
-    settlement.id,
-    { paidAt: new Date(), paidById: actor.id },
-    tx,
-  );
+  const updated = await settlementsRepo.setPaid(settlement.id, { paidAt: new Date(), paidById: actor.id }, tx);
   await auditLogsRepo.create(
     {
       groupId,
@@ -171,6 +222,8 @@ export async function markSettlementPaid(
         amount: settlement.amount.toFixed(2),
         from: settlement.fromUserName,
         to: settlement.toUserName,
+        before: { paid: false, version: settlement.version },
+        after: { paid: true, version: updated.version },
       },
     },
     tx,
@@ -178,26 +231,77 @@ export async function markSettlementPaid(
   return updated;
 }
 
-/// Adds an entry to an already-settled session and restamps the settlement from scratch.
+/// Withdraws a payment confirmation. A settlement's payment state is history both partners rely
+/// on, so this is its own recorded transition with a reason - never a silent toggle.
+export async function unmarkSettlementPaid(
+  groupId: string,
+  settlementId: string,
+  actor: Actor,
+  reason: string,
+  tx: Tx,
+  binding?: { version: number },
+): Promise<LedgerSettlement> {
+  const settlement = await lockSettlement(tx, groupId, settlementId);
+  if (!settlement) throw new HttpError(404, 'Settlement not found');
+  if (binding && binding.version !== settlement.version) throw new StaleStateError();
+  if (!settlement.paidAt) throw new HttpError(409, 'This settlement is not marked as paid.', 'NOT_PAID');
+
+  const updated = await settlementsRepo.setPaid(settlement.id, null, tx);
+  await auditLogsRepo.create(
+    {
+      groupId,
+      sessionId: settlement.sessionId,
+      userId: actor.id,
+      userName: actor.name,
+      action: 'settlement.unmarked_paid',
+      entityId: settlement.id,
+      details: {
+        reason,
+        before: {
+          paid: true,
+          paidAt: settlement.paidAt.toISOString(),
+          paidById: settlement.paidById,
+          version: settlement.version,
+        },
+        after: { paid: false, version: updated.version },
+      },
+    },
+    tx,
+  );
+  return updated;
+}
+
+/// Adds a forgotten entry to a settled, UNPAID session and restamps the settlement.
 ///
-/// The recomputation is the point. Writing a transaction into a closed session without
-/// redoing the arithmetic would leave the stored settlement quietly disagreeing with the
-/// entries it claims to summarise - the one thing a financial archive must never do.
+/// The superseded figures are preserved whole in LedgerSettlementRevision before anything is
+/// rewritten (the database refuses the restamp otherwise), so every version either partner ever
+/// agreed to can be reconstructed. A paid settlement is not amended: the payment was made against
+/// its figures. A correction to a paid period goes into the current session instead.
 export async function amendSettlement(
   groupId: string,
   groupCode: string,
   settlementId: string,
   entry: AmendEntry,
   actor: Actor,
-  tx: DbClient,
+  tx: Tx,
+  binding?: { version: number },
 ): Promise<LedgerSettlement> {
-  const settlement = await settlementsRepo.findByIdAndGroup(settlementId, groupId, tx);
+  const settlement = await lockSettlement(tx, groupId, settlementId);
   if (!settlement) throw new HttpError(404, 'Settlement not found');
+  if (binding && binding.version !== settlement.version) throw new StaleStateError();
+  if (settlement.paidAt) {
+    throw new HttpError(
+      409,
+      'This settlement is marked paid, so its figures cannot change. Record a correction in the current session instead.',
+      'SETTLEMENT_PAID',
+    );
+  }
 
-  const session = await ledgerSessionsRepo.findByIdAndGroup(settlement.sessionId, groupId, tx);
+  const session = await lockSession(tx, groupId, settlement.sessionId);
   if (!session) throw new HttpError(404, 'The session behind this settlement is missing');
 
-  await transactionsRepo.create(
+  await setWriteMode(tx, 'amend');
+  const added = await transactionsRepo.create(
     {
       groupId,
       sessionId: session.id,
@@ -212,35 +316,47 @@ export async function amendSettlement(
     tx,
   );
 
-  const { computation, summary } = await buildSummary(groupId, session, groupCode, actor.name, tx);
-  const before = {
-    totalProfit: settlement.totalProfit.toFixed(2),
-    amount: settlement.amount.toFixed(2),
-    from: settlement.fromUserName,
-    to: settlement.toUserName,
-  };
+  const lockedSession = await tx.ledgerSession.findUniqueOrThrow({ where: { id: session.id } });
+  const { computation, summary } = await buildSummary(groupId, lockedSession, groupCode, actor.name, tx);
+  const digest = await sessionDigest(tx, session.id);
 
+  await tx.ledgerSettlementRevision.create({
+    data: {
+      settlementId: settlement.id,
+      groupId,
+      version: settlement.version,
+      totalReceived: settlement.totalReceived,
+      totalExpense: settlement.totalExpense,
+      totalProfit: settlement.totalProfit,
+      sharePerPartner: settlement.sharePerPartner,
+      fromUserId: settlement.fromUserId,
+      fromUserName: settlement.fromUserName,
+      toUserId: settlement.toUserId,
+      toUserName: settlement.toUserName,
+      amount: settlement.amount,
+      summary: settlement.summary as Prisma.InputJsonValue,
+      transactionDigest: settlement.transactionDigest,
+      sessionVersion: settlement.sessionVersion,
+      reason: `amendment: added entry ${added.id}`,
+      supersededById: actor.id,
+    },
+  });
+
+  const stamped = figures(computation);
   const updated = await settlementsRepo.restamp(
     settlement.id,
     {
-      totalReceived: toRupees(computation.totalReceived).toFixed(2),
-      totalExpense: toRupees(computation.totalExpense).toFixed(2),
-      totalProfit: toRupees(computation.totalProfit).toFixed(2),
-      sharePerPartner: toRupees(computation.sharePerPartner).toFixed(2),
-      fromUserId: computation.from?.userId ?? null,
-      fromUserName: computation.from?.name ?? '',
-      toUserId: computation.to?.userId ?? null,
-      toUserName: computation.to?.name ?? '',
-      amount: toRupees(computation.amount).toFixed(2),
+      ...stamped,
       summary: summary as unknown as Prisma.InputJsonValue,
+      transactionDigest: digest,
+      sessionVersion: lockedSession.version,
       amendedAt: new Date(),
       amendmentCount: settlement.amendmentCount + 1,
-      // First amendment fixes the "was" figure; later ones leave it alone, so it always
-      // means "what this settlement said when both partners agreed to it".
       originalAmount: settlement.originalAmount ?? settlement.amount,
     },
     tx,
   );
+  await setWriteMode(tx, '');
 
   await auditLogsRepo.create(
     {
@@ -252,18 +368,28 @@ export async function amendSettlement(
       entityId: settlement.id,
       details: {
         added: {
+          id: added.id,
           type: entry.type,
           category: entry.category,
           amount: entry.amount,
-          date: entry.date.toISOString().slice(0, 10),
+          date: formatDateOnly(entry.date),
           ownerId: entry.ownerId,
         },
-        before,
+        before: {
+          version: settlement.version,
+          totalProfit: settlement.totalProfit.toFixed(2),
+          amount: settlement.amount.toFixed(2),
+          from: settlement.fromUserName,
+          to: settlement.toUserName,
+          transactionDigest: settlement.transactionDigest,
+        },
         after: {
-          totalProfit: toRupees(computation.totalProfit).toFixed(2),
-          amount: toRupees(computation.amount).toFixed(2),
-          from: computation.from?.name ?? '',
-          to: computation.to?.name ?? '',
+          version: updated.version,
+          totalProfit: stamped.totalProfit,
+          amount: stamped.amount,
+          from: stamped.fromUserName,
+          to: stamped.toUserName,
+          transactionDigest: digest,
         },
       },
     },

@@ -1,0 +1,64 @@
+# Database migrations, run on purpose - never by the app's own build. See docs/DATABASE_ROLES.md.
+#
+# The app's environment on Render holds only the runtime role's connection string (DATABASE_URL).
+# The OWNER connection that migrations need lives here, in a GitHub Environment secret, so a
+# compromise of the running app never yields the power to alter, drop or un-guard a table.
+#
+# One-time setup (GitHub -> Settings -> Environments), for each of `staging` and `production`:
+#   - secret OWNER_DIRECT_URL     the Supabase DIRECT (5432) connection as the owner (postgres)
+#   - secret RUNTIME_DATABASE_URL the connection the app uses (the ledger_app role, pooled 6543)
+#   - production: "Required reviewers" (someone other than whoever starts the run), and
+#     "Deployment branches: main only".
+#
+# Order of a release: backup -> this workflow (migrate + verify) -> Render "Manual Deploy".
+# The server refuses to start on a schema that is missing a migration, so deploying first fails
+# safely: the previous release keeps serving.
+name: Migrate database
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Which database
+        type: choice
+        options: [staging, production]
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Migrate ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx prisma generate
+      - run: npm rebuild esbuild
+      - name: Apply migrations (as the owner)
+        env:
+          NODE_ENV: development # the CLI only; it must not demand the web server's production settings
+          # Encrypted. For a verified certificate set DATABASE_SSL=verify-full and DATABASE_CA_CERT to the
+          # Supabase CA (Project Settings -> Database -> SSL), written to a file in an earlier step.
+          DATABASE_SSL: require
+          LEDGER_ALLOW_REMOTE_DB: "1" # a deliberate release step against the shared database
+          DIRECT_URL: ${{ secrets.OWNER_DIRECT_URL }}
+        run: npm run db:migrate
+      - name: Verify the runtime role (as the app connects)
+        env:
+          NODE_ENV: development
+          DATABASE_SSL: require
+          LEDGER_ALLOW_REMOTE_DB: "1" # a deliberate release step against the shared database
+          DATABASE_URL: ${{ secrets.RUNTIME_DATABASE_URL }}
+        run: npm run db:verify-roles

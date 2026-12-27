@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { api, ApiError } from '../../api/client';
+import { api, ApiError, newIdempotencyKey, normalizeAmountInput } from '../../api/client';
 import { ConfirmSheet, Empty, ErrorText, PageHead, SectionLabel, Spinner } from '../../components/ui';
 import { CheckCircleIcon, ChevronRightIcon, PlusIcon } from '../../components/Icons';
 import { TransactionRow } from '../../components/TransactionRow';
@@ -14,11 +14,12 @@ import {
   formatSignedFull,
   todayIso,
 } from '../../lib/format';
-import type { Settlement, TxnType } from '../../lib/types';
+import type { Settlement, SettlementRevision, Transaction, TxnType } from '../../lib/types';
 
-/// Historical settlements. The figures shown are the stored snapshot, never a fresh
-/// calculation from the live ledger - so a past settlement cannot shift because something in
-/// the current session did. It can still be corrected, but only deliberately: see AmendForm.
+/// Historical settlements. The figures shown are the stored snapshot, never a fresh calculation
+/// from the live ledger - so a past settlement cannot shift because something in the current
+/// session did. It changes only deliberately: an approved amendment (which keeps the superseded
+/// version) or, for a mistake in one of its entries, a correction recorded in the current session.
 export function SettlementListScreen() {
   const navigate = useNavigate();
   const [settlements, setSettlements] = useState<Settlement[] | null>(null);
@@ -97,34 +98,47 @@ export function SettlementDetailScreen() {
   const { id } = useParams<{ id: string }>();
   const { me, refresh, pendingApproval } = useApp();
   const [settlement, setSettlement] = useState<Settlement | null>(null);
+  const [revisions, setRevisions] = useState<SettlementRevision[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmUnpaid, setConfirmUnpaid] = useState(false);
+  const [unpaidReason, setUnpaidReason] = useState('');
   const [adding, setAdding] = useState(false);
+  const [correcting, setCorrecting] = useState(false);
+  const paidKey = useRef(newIdempotencyKey());
+  const unpaidKey = useRef(newIdempotencyKey());
 
   const reload = async () => {
-    const data = await api<{ settlement: Settlement }>(`/settlement/history/${id}`);
+    const data = await api<{ settlement: Settlement; revisions: SettlementRevision[] }>(`/settlement/history/${id}`);
     setSettlement(data.settlement);
+    setRevisions(data.revisions ?? []);
   };
 
   useEffect(() => {
     let cancelled = false;
-    api<{ settlement: Settlement }>(`/settlement/history/${id}`)
-      .then((data) => !cancelled && setSettlement(data.settlement))
+    api<{ settlement: Settlement; revisions: SettlementRevision[] }>(`/settlement/history/${id}`)
+      .then((data) => {
+        if (cancelled) return;
+        setSettlement(data.settlement);
+        setRevisions(data.revisions ?? []);
+      })
       .catch((err) => !cancelled && setError(err instanceof ApiError ? err.message : 'Not found.'));
     return () => {
       cancelled = true;
     };
   }, [id]);
 
-  // Confirming the payment asks the other partner; withdrawing it does not. Marking paid is
-  // a claim about the real world that only they can verify, whereas un-marking just returns
-  // the settlement to "not yet paid" - the conservative direction, so it needs no permission.
+  const needsApproval = (me?.partners.length ?? 0) >= 2;
+
+  // Confirming the payment asks the other partner. So does withdrawing it: once recorded as paid,
+  // the payment state is history both partners rely on, and undoing it needs a reason.
   const requestPaid = async () => {
     setBusy(true);
     setError(null);
     try {
-      await api('/approvals/mark-paid', { method: 'POST', body: { settlementId: id } });
+      await api('/approvals/mark-paid', { method: 'POST', body: { settlementId: id }, idempotencyKey: paidKey.current });
+      paidKey.current = newIdempotencyKey();
       await reload();
       await refresh();
     } catch (err) {
@@ -138,10 +152,17 @@ export function SettlementDetailScreen() {
     setBusy(true);
     setError(null);
     try {
-      await api(`/settlement/history/${id}/paid`, { method: 'DELETE' });
+      const res = await api<{ applied: boolean }>('/approvals/unmark-paid', {
+        method: 'POST',
+        body: { settlementId: id, reason: unpaidReason.trim() },
+        idempotencyKey: unpaidKey.current,
+      });
+      unpaidKey.current = newIdempotencyKey();
+      setNotice(res.applied ? null : 'Your partner has been asked to confirm the payment did not happen.');
       await reload();
       await refresh();
       setConfirmUnpaid(false);
+      setUnpaidReason('');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not update.');
     } finally {
@@ -171,9 +192,11 @@ export function SettlementDetailScreen() {
 
   const summary = settlement.summary;
   const isSquare = settlement.amount === 0 || !settlement.fromUserName;
-  const needsApproval = (me?.partners.length ?? 0) >= 2;
   const awaitingPaidApproval =
     pendingApproval?.kind === 'mark_paid' && pendingApproval.settlementId === settlement.id;
+  const correctable = summary.transactions.filter(
+    (txn) => !txn.isReversal && me && (txn.createdById === me.user.id || txn.ownerId === me.user.id),
+  );
 
   return (
     <>
@@ -186,14 +209,14 @@ export function SettlementDetailScreen() {
         )}
 
         <ErrorText>{error}</ErrorText>
+        {notice && <p className="edit-window-note" role="status">{notice}</p>}
 
-        {/* Payment status, first thing on the screen. Whether the money actually moved is the
-            question someone opens an old settlement to answer. */}
         {settlement.paid ? (
           <button
             className="paid-banner"
             style={{ width: '100%', textAlign: 'left' }}
             onClick={() => setConfirmUnpaid(true)}
+            disabled={pendingApproval !== null}
           >
             <span className="paid-tick">
               <CheckCircleIcon size={22} />
@@ -214,11 +237,7 @@ export function SettlementDetailScreen() {
             Waiting for your partner to confirm this payment
           </div>
         ) : (
-          <button
-            className="btn btn--green"
-            onClick={requestPaid}
-            disabled={busy || pendingApproval !== null}
-          >
+          <button className="btn btn--green" onClick={requestPaid} disabled={busy || pendingApproval !== null}>
             <CheckCircleIcon size={20} />{' '}
             {busy ? 'Sending…' : `Settle ${formatRupees(settlement.amount)}`}
           </button>
@@ -251,8 +270,7 @@ export function SettlementDetailScreen() {
             <p style={{ color: 'var(--warn-fg)', margin: '10px 0 0', fontSize: 13, fontWeight: 600 }}>
               Amended {settlement.amendmentCount}{' '}
               {settlement.amendmentCount === 1 ? 'time' : 'times'}
-              {settlement.originalAmount !== null &&
-                ` · was ${formatRupees(settlement.originalAmount)}`}
+              {settlement.originalAmount !== null && ` · was ${formatRupees(settlement.originalAmount)}`}
               {settlement.amendedAt ? ` · ${formatDateShort(settlement.amendedAt)}` : ''}
             </p>
           )}
@@ -293,7 +311,23 @@ export function SettlementDetailScreen() {
           <TransactionRow key={txn.id} txn={txn} />
         ))}
 
-        {adding ? (
+        {correcting ? (
+          <CorrectionForm
+            candidates={correctable}
+            needsApproval={needsApproval}
+            onCancel={() => setCorrecting(false)}
+            onDone={async (applied) => {
+              setCorrecting(false);
+              setNotice(
+                applied
+                  ? 'Correction recorded in the current session. This settlement is unchanged.'
+                  : 'Correction sent to your partner for approval. This settlement stays unchanged either way.',
+              );
+              await refresh();
+            }}
+            onError={setError}
+          />
+        ) : adding ? (
           <AmendForm
             settlementId={settlement.id}
             needsApproval={needsApproval}
@@ -306,29 +340,63 @@ export function SettlementDetailScreen() {
             onError={setError}
           />
         ) : (
-          <button
-            className="btn btn--ghost"
-            style={{ marginTop: 12 }}
-            onClick={() => setAdding(true)}
-            disabled={pendingApproval !== null}
-          >
-            <PlusIcon size={19} /> Add entry to this settlement
-          </button>
+          <div className="btn-row" style={{ marginTop: 12 }}>
+            {!settlement.paid && (
+              <button className="btn btn--ghost" onClick={() => setAdding(true)} disabled={pendingApproval !== null}>
+                <PlusIcon size={19} /> Add forgotten entry
+              </button>
+            )}
+            {correctable.length > 0 && (
+              <button className="btn btn--ghost" onClick={() => setCorrecting(true)} disabled={pendingApproval !== null}>
+                Correct an entry
+              </button>
+            )}
+          </div>
+        )}
+
+        {revisions.length > 0 && (
+          <>
+            <SectionLabel>Earlier versions</SectionLabel>
+            {revisions.map((revision) => (
+              <div className="card" key={revision.version}>
+                <DetailLine label={`Version ${revision.version}`} value={formatRupees(revision.amount)} />
+                <p style={{ color: 'var(--text-muted)', fontSize: 13, margin: '4px 0 0' }}>
+                  {revision.fromUserName ? `${revision.fromUserName} → ${revision.toUserName}` : 'All square'} ·
+                  replaced {formatDateTime(revision.supersededAt)}
+                </p>
+              </div>
+            ))}
+          </>
         )}
 
         <p style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 18 }}>
           Settled by {summary.closedByName} on {formatDateTime(settlement.closedAt)}. Share per
-          partner: {formatRupees(settlement.sharePerPartner)}. Adding an entry here recalculates
-          this settlement{needsApproval ? ' once your partner approves it' : ''}.
+          partner: {formatRupees(settlement.sharePerPartner)}. Entries in a settled session never
+          change: adding a forgotten entry recalculates this settlement and keeps the earlier version,
+          and a correction is recorded in the current session instead.
         </p>
       </div>
 
       {confirmUnpaid && (
         <ConfirmSheet
           title="Mark this as unpaid?"
-          body="This removes the payment confirmation. Your partner will see that it was marked paid and then undone."
-          confirmLabel="Mark unpaid"
+          body={
+            <>
+              This removes the payment confirmation{needsApproval ? ' once your partner agrees' : ''}. Both of
+              you will see that it was marked paid and then undone, and why.
+              <textarea
+                className="input"
+                style={{ marginTop: 12 }}
+                value={unpaidReason}
+                maxLength={500}
+                placeholder="Why? (for example: the transfer bounced)"
+                onChange={(e) => setUnpaidReason(e.target.value)}
+              />
+            </>
+          }
+          confirmLabel={needsApproval ? 'Send for approval' : 'Mark unpaid'}
           busy={busy}
+          disabled={unpaidReason.trim().length < 3}
           onConfirm={clearPaid}
           onCancel={() => setConfirmUnpaid(false)}
         />
@@ -337,9 +405,142 @@ export function SettlementDetailScreen() {
   );
 }
 
-/// Adds a forgotten entry to a settled session. With two partners this sends a request rather
-/// than writing directly - changing a settlement both of them agreed to is at least as
-/// consequential as closing one.
+/// Corrects one entry of a settled session. Nothing in the settled session changes: a reversal of
+/// the entry (and, optionally, the corrected entry) is recorded in the current session, so the
+/// next settlement carries the difference.
+function CorrectionForm({
+  candidates,
+  needsApproval,
+  onCancel,
+  onDone,
+  onError,
+}: {
+  candidates: Transaction[];
+  needsApproval: boolean;
+  onCancel: () => void;
+  onDone: (applied: boolean) => Promise<void>;
+  onError: (message: string | null) => void;
+}) {
+  const [targetId, setTargetId] = useState(candidates[0]?.id ?? '');
+  const [reason, setReason] = useState('');
+  const [replace, setReplace] = useState(true);
+  const target = candidates.find((c) => c.id === targetId);
+  const [amount, setAmount] = useState(target?.amountExact ?? '');
+  const [date, setDate] = useState(target?.date ?? todayIso());
+  const [notes, setNotes] = useState(target?.notes ?? '');
+  const [busy, setBusy] = useState(false);
+  const key = useRef(newIdempotencyKey());
+
+  const exactAmount = normalizeAmountInput(amount);
+  const canSave = Boolean(target) && reason.trim().length >= 3 && (!replace || exactAmount !== null) && !busy;
+
+  const choose = (id: string) => {
+    const next = candidates.find((c) => c.id === id);
+    setTargetId(id);
+    setAmount(next?.amountExact ?? '');
+    setDate(next?.date ?? todayIso());
+    setNotes(next?.notes ?? '');
+    key.current = newIdempotencyKey();
+  };
+
+  const submit = async () => {
+    if (!canSave || !target) return;
+    setBusy(true);
+    onError(null);
+    try {
+      const res = await api<{ applied: boolean }>(`/transactions/${target.id}/corrections`, {
+        method: 'POST',
+        idempotencyKey: key.current,
+        body: {
+          reason: reason.trim(),
+          replacement: replace
+            ? { type: target.type, category: target.category, amount: exactAmount, date, notes: notes.trim(), ownerId: target.ownerId }
+            : null,
+        },
+      });
+      await onDone(res.applied);
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : 'Could not record that correction.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ marginTop: 12 }}>
+      <div className="field">
+        <label className="field-label" htmlFor="correct-target">Entry to correct</label>
+        <select id="correct-target" className="input" value={targetId} onChange={(e) => choose(e.target.value)}>
+          {candidates.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.date} · {c.category} · {formatRupees(c.amount)} · {c.ownerName}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="field">
+        <label className="field-label" htmlFor="correct-reason">Reason</label>
+        <input
+          id="correct-reason"
+          className="input"
+          value={reason}
+          maxLength={500}
+          placeholder="What was wrong with it?"
+          onChange={(e) => setReason(e.target.value)}
+        />
+      </div>
+
+      <div className="pill-row" style={{ marginBottom: 12 }}>
+        <button className={`pill${replace ? ' pill--active' : ''}`} onClick={() => setReplace(true)}>
+          Replace with corrected entry
+        </button>
+        <button className={`pill${!replace ? ' pill--active' : ''}`} onClick={() => setReplace(false)}>
+          It should not exist
+        </button>
+      </div>
+
+      {replace && (
+        <>
+          <div className="field">
+            <label className="field-label" htmlFor="correct-amount">Correct amount</label>
+            <input
+              id="correct-amount"
+              className="input"
+              inputMode="decimal"
+              value={amount}
+              onChange={(e) => {
+                const next = e.target.value.replace(/[^0-9.]/g, '');
+                if (/^[0-9]{0,12}\.?[0-9]{0,2}$/.test(next)) {
+                  setAmount(next);
+                  key.current = newIdempotencyKey();
+                }
+              }}
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="correct-date">Date</label>
+            <input id="correct-date" type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="correct-notes">Notes (optional)</label>
+            <input id="correct-notes" className="input" value={notes} maxLength={500} onChange={(e) => setNotes(e.target.value)} />
+          </div>
+        </>
+      )}
+
+      <div className="btn-row">
+        <button className="btn btn--ghost btn--sm" onClick={onCancel} disabled={busy}>Cancel</button>
+        <button className="btn btn--sm" onClick={submit} disabled={!canSave}>
+          {busy ? 'Sending…' : needsApproval ? 'Send for approval' : 'Record correction'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/// Adds a forgotten entry to a settled, unpaid session. With two partners this sends a request
+/// rather than writing directly.
 function AmendForm({
   settlementId,
   needsApproval,
@@ -361,9 +562,10 @@ function AmendForm({
   const [notes, setNotes] = useState('');
   const [ownerId, setOwnerId] = useState(me?.user.id ?? '');
   const [busy, setBusy] = useState(false);
+  const key = useRef(newIdempotencyKey());
 
-  const value = Number(amount);
-  const canSave = amount !== '' && Number.isFinite(value) && value > 0 && !busy;
+  const exactAmount = normalizeAmountInput(amount);
+  const canSave = exactAmount !== null && !busy;
 
   const chooseType = (next: TxnType) => {
     setType(next);
@@ -371,13 +573,14 @@ function AmendForm({
   };
 
   const submit = async () => {
-    if (!canSave) return;
+    if (!canSave || exactAmount === null) return;
     setBusy(true);
     onError(null);
     try {
       await api('/approvals/amend-settlement', {
         method: 'POST',
-        body: { settlementId, type, category, amount: value, date, notes: notes.trim(), ownerId },
+        idempotencyKey: key.current,
+        body: { settlementId, type, category, amount: exactAmount, date, notes: notes.trim(), ownerId },
       });
       await onDone();
     } catch (err) {
@@ -410,7 +613,10 @@ function AmendForm({
             style={{ fontSize: 22 }}
             onChange={(e) => {
               const next = e.target.value.replace(/[^0-9.]/g, '');
-              if (/^[0-9]*\.?[0-9]{0,2}$/.test(next)) setAmount(next);
+              if (/^[0-9]{0,12}\.?[0-9]{0,2}$/.test(next)) {
+                setAmount(next);
+                key.current = newIdempotencyKey();
+              }
             }}
           />
         </div>
@@ -448,13 +654,7 @@ function AmendForm({
 
       <div className="field">
         <label className="field-label" htmlFor="amend-date">Date</label>
-        <input
-          id="amend-date"
-          type="date"
-          className="input"
-          value={date}
-          onChange={(e) => setDate(e.target.value)}
-        />
+        <input id="amend-date" type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} />
       </div>
 
       <div className="field">
@@ -481,15 +681,7 @@ function AmendForm({
   );
 }
 
-function DetailLine({
-  label,
-  value,
-  tone,
-}: {
-  label: string;
-  value: string;
-  tone?: 'in' | 'out';
-}) {
+function DetailLine({ label, value, tone }: { label: string; value: string; tone?: 'in' | 'out' }) {
   return (
     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '4px 0' }}>
       <span style={{ color: 'var(--text-muted)' }}>{label}</span>

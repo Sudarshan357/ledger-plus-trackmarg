@@ -1,17 +1,17 @@
 // Ledger+ data model.
 //
-// This schema spans TWO Postgres schemas on the one shared Supabase database:
+// Ledger+ runs on its own Supabase project and owns every table in it. The data spans two
+// Postgres schemas, a layout inherited from when it shared a database with the Trackmarg
+// transport app:
 //
-//   public  - the existing Trackmarg tables (Group, User, Session, Role). Ledger+ READS and
-//             WRITES these because that is the whole point of "same Trackmarg Group Code
-//             system": a Ledger+ partnership IS a Trackmarg Group, and a Ledger+ partner IS a
-//             Trackmarg User. They are mirrored here field-for-field so Prisma can talk to
-//             them, but Ledger+ NEVER migrates them - the transport app owns their DDL.
+//   public  - Group, User, Session (identity and sign-in). Created by migration
+//             0000_public_baseline.sql and migrated by Ledger+ like everything else.
 //
-//   ledger  - every table Ledger+ actually owns. Keeping them out of `public` is deliberate:
-//             the transport app's Prisma datasource only ever looks at `public`, so these
-//             tables are invisible to its migration engine and can never show up as schema
-//             drift there. Ledger+ can evolve its own storage without touching Trackmarg.
+//   ledger  - the books: memberships, workspaces, sessions, entries, settlements, approvals,
+//             individual records, invites, audit and support logs.
+//
+// WHAT KIND OF ACCOUNT a group is lives in ledger."Workspace" (individual | partnership), fixed
+// at creation and enforced by the database (0011). It is never inferred from membership.
 //
 // Cross-schema foreign keys (ledger.* -> public."Group"/"User") are plain Postgres FKs and
 // work exactly like same-schema ones.
@@ -55,7 +55,8 @@ model Group {
   transactions    LedgerTransaction[]
   settlements     LedgerSettlement[]
   ledgerApprovals LedgerApproval[]
-  ledgerAuditLogs LedgerAuditLog[]
+  workspace       Workspace?
+  invites         LedgerInvite[]
 
   @@schema("public")
 }
@@ -74,6 +75,8 @@ model User {
   passwordHash String
   email        String?
   active       Boolean  @default(true)
+  /// Set once the phone number was proven with a one-time code.
+  phoneVerifiedAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
@@ -98,6 +101,21 @@ model Session {
   lastSeenAt DateTime  @default(now())
   userAgent  String?
   ip         String?
+  /// How this session was opened: 'passkey' | 'register' | 'legacy-pin' | 'recovery' | 'grant' |
+  /// 'impersonation' ('legacy' for sessions the pre-passkey release opened). Only passkey, register
+  /// and impersonation sessions are ever full.
+  /// The defaults are the narrowest values on purpose (migration 0012); code always sets both.
+  authMethod String    @default("legacy")
+  /// 'full', or 'enroll-passkey': may do nothing but add a passkey (and sign out). Never promoted:
+  /// the Session_guard trigger refuses enroll-passkey -> full.
+  scope      String    @default("enroll-passkey")
+  /// When the person last proved presence with a passkey on this session. Sensitive changes need it recent.
+  reauthAt   DateTime?
+  /// PIN checks made through this session (pre-passkey sessions get MAX_SESSION_PIN_ATTEMPTS; 0014).
+  pinAttempts Int      @default(0)
+
+  /// Present only for a session opened by the support console. Such a session is read-only.
+  impersonation LedgerImpersonation?
 
   @@index([userId])
   @@index([expiresAt])
@@ -120,7 +138,15 @@ model LedgerMember {
   /// 'owner' = created the group, 'partner' = joined with the code. Both have identical
   /// financial permissions; this only records who started the partnership.
   role     String   @default("partner")
+  /// Mirrors the workspace's type; set by the database on insert (0011) and never changed.
+  /// The product an account gets is the WORKSPACE type - see workspaceTypeOf() in
+  /// services/serializers.ts.
+  mode     String   @default("partnership")
   joinedAt DateTime @default(now())
+  /// Set when this membership should never have existed (someone who got into an individual
+  /// account before joins were refused). Access is refused; the row is kept as evidence.
+  suspendedAt     DateTime?
+  suspendedReason String?
 
   @@unique([groupId, userId])
   @@index([groupId])
@@ -140,6 +166,9 @@ model LedgerSession {
   startedAt  DateTime  @default(now())
   closedAt   DateTime?
   closedById String?
+  /// Incremented by a database trigger on every write to one of this session's entries. Once
+  /// closed, it only moves through an approved amendment.
+  version    Int       @default(1)
 
   transactions LedgerTransaction[]
   settlement   LedgerSettlement?
@@ -174,6 +203,24 @@ model LedgerTransaction {
   /// typed in normally. Unique per group, which is what makes restoring the same file twice
   /// a no-op instead of doubling the books.
   sourceId String?
+
+  /// Correction lineage. A reversal cancels one historical entry (it counts negatively); a
+  /// correction is the replacement for one. Both live in the session that was active when the
+  /// correction was approved; the original is never modified. `reason` is required for both.
+  reversalOfId   String?
+  correctionOfId String?
+  reason         String?
+
+  /// The group's partnership ledger. NOT NULL in the database; the session-gate trigger fills and
+  /// verifies it on insert, so it is optional here only so callers need not pass it.
+  ledgerId            String?
+  /// Always 'partnership' (CHECK); with ledgerId it forms a foreign key to Ledger(id, type).
+  ledgerType          String  @default("partnership")
+  /// Client-generated id of an entry created offline. Unique per group.
+  clientTransactionId String?
+  /// 'online' | 'offline-sync'
+  source              String  @default("online")
+  operationId         String?
 
   createdById String
   createdAt   DateTime  @default(now())
@@ -231,11 +278,180 @@ model LedgerSettlement {
   amendmentCount Int       @default(0)
   originalAmount Decimal?  @db.Decimal(14, 2)
 
+  /// Set by a database trigger: 1 at creation, +1 on every later change (amendment or payment
+  /// state). Approvals concerning a settlement are bound to this number.
+  version           Int     @default(1)
+  /// ledger.session_transaction_digest() of the session's live entries these figures came from.
+  transactionDigest String?
+  sessionVersion    Int?
+
   createdById String
   createdAt   DateTime @default(now())
 
   @@unique([groupId, seq])
   @@index([groupId])
+  @@schema("ledger")
+}
+
+/// A superseded state of a settlement, written before an amendment restamps it. Append-only.
+model LedgerSettlementRevision {
+  id                String   @id @default(dbgenerated("gen_random_uuid()::text"))
+  settlementId      String
+  groupId           String
+  version           Int
+  totalReceived     Decimal  @db.Decimal(14, 2)
+  totalExpense      Decimal  @db.Decimal(14, 2)
+  totalProfit       Decimal  @db.Decimal(14, 2)
+  sharePerPartner   Decimal  @db.Decimal(14, 2)
+  fromUserId        String?
+  fromUserName      String
+  toUserId          String?
+  toUserName        String
+  amount            Decimal  @db.Decimal(14, 2)
+  summary           Json
+  transactionDigest String?
+  sessionVersion    Int?
+  reason            String
+  supersededById    String
+  supersededAt      DateTime @default(now())
+
+  @@unique([settlementId, version])
+  @@schema("ledger")
+}
+
+/// Stored results of idempotent requests, scoped per partnership and partner.
+model LedgerIdempotencyKey {
+  id             String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  groupId        String
+  actorId        String
+  key            String
+  operation      String
+  requestHash    String
+  responseStatus Int?
+  responseBody   Json?
+  createdAt      DateTime  @default(now())
+  completedAt    DateTime?
+
+  @@unique([groupId, actorId, key])
+  @@schema("ledger")
+}
+
+model LedgerImpersonation {
+  sessionId String   @id
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  operator  String
+  readOnly  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@schema("ledger")
+}
+
+/// The ledger registry. `type` decides the scope, enforced by CHECK:
+///   partnership -> groupId only
+///   individual  -> ownerUserId + personId only
+model Ledger {
+  id          String   @id @default(dbgenerated("gen_random_uuid()::text"))
+  type        String
+  groupId     String?
+  ownerUserId String?
+  personId    String?
+  createdAt   DateTime @default(now())
+
+  @@schema("ledger")
+}
+
+/// An external person an owner keeps a private record about. Not a Ledger+ user: no credentials,
+/// no membership, visible only to `ownerUserId`. Archived, never deleted.
+model LedgerPerson {
+  id          String    @id
+  ownerUserId String
+  displayName String
+  phone       String?
+  notes       String    @default("")
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @default(now())
+
+  @@schema("ledger")
+}
+
+/// One entry in an individual record. Append-only: the only permitted change is voiding it once,
+/// with a reason. See backend/src/domain/ledgerDomain.ts for what each kind does to the balance.
+model IndividualEntry {
+  id              String    @id
+  ledgerId        String
+  ledgerType      String    @default("individual")
+  /// The session this entry belongs to. Pinned by the database on insert and never moved:
+  /// an entry saved offline for a session that has since closed is refused, not re-filed.
+  sessionId       String
+  ownerUserId     String
+  /// 'expense' | 'payment_made' | 'incoming' | 'payment_received'
+  kind            String
+  amount          Decimal   @db.Decimal(14, 2)
+  date            DateTime  @db.Date
+  notes           String    @default("")
+  category        String    @default("")
+  createdById     String
+  /// Server receipt time, set by the database.
+  createdAt       DateTime  @default(now())
+  /// The device's claim; informational only.
+  clientCreatedAt DateTime?
+  source          String    @default("online")
+  operationId     String?
+  replacesEntryId String?
+  voidedAt        DateTime?
+  voidedById      String?
+  voidReason      String?
+
+  @@index([sessionId, kind])
+  @@schema("ledger")
+}
+
+/// One period of an individual record. The same lifecycle a partnership session has - one live
+/// at a time, closed once, immutable afterwards - for one owner's private record instead of a
+/// group. Closing freezes the final outstanding and a summary on the row; `settled` says whether
+/// the money was actually squared up, which is this model's counterpart of a settlement's paidAt.
+model IndividualSession {
+  id          String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  ledgerId    String
+  ownerUserId String
+  /// 1, 2, 3... per record.
+  seq         Int
+  status      String    @default("active")
+  startedAt   DateTime  @default(now())
+  closedAt    DateTime?
+  closedById  String?
+  /// 'settled' | 'written_off' | 'new_session'. A session with a balance closes only through an
+  /// IndividualSettlement event; 'new_session' is for a session that came to exactly zero.
+  closeReason String?
+  settled     Boolean   @default(false)
+  /// The outstanding frozen at close. Positive: the person owed the owner.
+  outstanding Decimal?  @db.Decimal(18, 2)
+  summary     Json?
+  /// Bumped by a database trigger on every write to one of this session's entries.
+  version     Int       @default(1)
+
+  @@unique([ledgerId, seq])
+  @@unique([id, ledgerId])
+  @@index([ledgerId, seq])
+  @@index([ownerUserId])
+  @@schema("ledger")
+}
+
+/// Every support-console access, successful or not. Append-only, independent of any group.
+model SupportAccessLog {
+  id            String   @id @default(dbgenerated("gen_random_uuid()::text"))
+  operator      String
+  action        String
+  outcome       String
+  targetGroupId String?
+  targetUserId  String?
+  ip            String?
+  userAgent     String?
+  requestId     String?
+  details       Json?
+  createdAt     DateTime @default(now())
+
   @@schema("ledger")
 }
 
@@ -277,24 +493,161 @@ model LedgerApproval {
   settlementId  String?
   transactionId String?
 
+  /// The state this request was made against. Executing it re-reads that state under lock and
+  /// refuses (marking the request 'superseded') if it has moved: a session digest for closing, a
+  /// settlement version for payment and amendment, an entry digest for edits and deletions.
+  boundVersion Int?
+  boundDigest  String?
+  reason       String?
+
   @@index([groupId, status])
   @@schema("ledger")
 }
 
 /// Append-only audit trail. This is the only record that survives a permanent delete, which
 /// is exactly why it exists: partnership money should never be erasable without a trace.
+/// Enforced append-only by a database trigger, and deliberately NOT a foreign key to Group: the
+/// evidence about a partnership outlives the partnership.
 model LedgerAuditLog {
   id        String   @id @default(cuid())
   groupId   String
-  group     Group    @relation(fields: [groupId], references: [id], onDelete: Cascade)
   sessionId String?
   userId    String
   userName  String
+  /// 'partner' | 'support' | 'system'
+  actorType String   @default("partner")
   action    String
   entityId  String?
   details   Json?
+  requestId String?
+  /// 'online' | 'offline-sync' - how the mutation reached the server.
+  source          String?
+  /// The client's stable id for the logical operation (offline outbox id).
+  operationId     String?
+  /// The device's own claim of when the operation was created. Informational; never authoritative.
+  clientCreatedAt DateTime?
   createdAt DateTime @default(now())
 
   @@index([groupId, createdAt])
+  @@schema("ledger")
+}
+
+/// What KIND of account a group is, fixed when it is created and never changed (0011). An
+/// individual workspace has exactly one member and cannot be joined; a partnership has at most two.
+model Workspace {
+  groupId   String   @id
+  group     Group    @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  /// 'individual' | 'partnership'
+  type      String
+  createdAt DateTime @default(now())
+
+  @@schema("ledger")
+}
+
+/// A single-use, expiring, revocable invitation into a partnership. Only the token's SHA-256 is
+/// stored; the token is shown once, to the member who created it.
+model LedgerInvite {
+  id          String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  groupId     String
+  group       Group     @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  tokenHash   String    @unique
+  createdById String
+  createdAt   DateTime  @default(now())
+  expiresAt   DateTime
+  usedAt      DateTime?
+  usedById    String?
+  revokedAt   DateTime?
+  revokedById String?
+
+  @@schema("ledger")
+}
+
+/// The event that closes an individual session with a balance: a settlement (the money changed
+/// hands) or a write-off (it never will). Append-only; the database checks it against the entries.
+model IndividualSettlement {
+  id          String   @id @default(dbgenerated("gen_random_uuid()::text"))
+  sessionId   String   @unique
+  ledgerId    String
+  ownerUserId String
+  /// 'settlement' | 'write_off'
+  kind        String
+  amount      Decimal  @db.Decimal(18, 2)
+  /// 'person_to_owner' | 'owner_to_person'
+  direction   String
+  /// 'cash' | 'upi' | 'bank_transfer' | 'cheque' | 'other'
+  method      String?
+  reference   String   @default("")
+  note        String   @default("")
+  /// Required for a write-off.
+  reason      String?
+  createdById String
+  createdAt   DateTime @default(now())
+
+  @@schema("ledger")
+}
+
+
+/// A WebAuthn credential (passkey). The account's real sign-in credential. Revoked, never deleted.
+model Passkey {
+  id            String    @id
+  userId        String
+  publicKey     Bytes
+  counter       BigInt    @default(0)
+  transports    String[]  @default([])
+  /// 'singleDevice' | 'multiDevice'
+  deviceType    String
+  backedUp      Boolean   @default(false)
+  aaguid        String    @default("")
+  name          String    @default("Passkey")
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime?
+  revokedAt     DateTime?
+  revokedReason String?
+
+  @@schema("ledger")
+}
+
+/// A single-use, short-lived WebAuthn challenge.
+model AuthChallenge {
+  id        String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  /// 'register' | 'login' | 'add' | 'reauth'
+  purpose   String
+  userId    String?
+  sessionId String?
+  challenge String
+  payload   Json?
+  createdAt DateTime  @default(now())
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  @@schema("ledger")
+}
+
+/// A one-time code sent to a phone for recovery. Only its hash is stored.
+model PhoneVerification {
+  id        String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  userId    String
+  /// 'recovery' | 'enrollment'
+  purpose   String
+  codeHash  String
+  attempts  Int       @default(0)
+  createdAt DateTime  @default(now())
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  @@schema("ledger")
+}
+
+/// A one-time right to add a passkey to an account, e.g. handed out by support after an identity
+/// check. Redeeming it also needs a code sent to the account's phone.
+model EnrollmentGrant {
+  id         String    @id @default(dbgenerated("gen_random_uuid()::text"))
+  userId     String
+  tokenHash  String    @unique
+  issuedBy   String
+  createdAt  DateTime  @default(now())
+  expiresAt  DateTime
+  redeemedAt DateTime?
+
   @@schema("ledger")
 }

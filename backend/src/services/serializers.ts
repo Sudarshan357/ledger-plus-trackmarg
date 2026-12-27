@@ -1,36 +1,63 @@
-// Bridges Prisma rows to the JSON shape the frontend consumes: Decimal becomes a plain
-// number of rupees, Date becomes ISO-8601, and internal columns the UI has no business
-// knowing about (passwordHash above all) never leave this file.
+// Bridges Prisma rows to the JSON shape the frontend consumes: Decimal becomes a plain number of
+// rupees for display, Date becomes ISO-8601, and internal columns the UI has no business knowing
+// about (passwordHash above all) never leave this file.
+//
+// Every money field keeps its historical numeric shape for compatibility and, where a client may
+// need the exact value, gains an `...Exact` decimal string beside it. Numbers are derived from
+// exact paise, so they are the nearest double to a two-decimal value and render exactly.
 import type {
   Group,
   LedgerApproval,
   LedgerMember,
   LedgerSession,
   LedgerSettlement,
+  LedgerSettlementRevision,
   LedgerTransaction,
   User,
   Prisma,
 } from '@prisma/client';
 import { formatGroupCode, initialsOf } from './codes.js';
-import { toRupees, toPaise, type PartnerTotals, type SettlementComputation } from './money.js';
+import {
+  paiseToDecimalString,
+  toPaise,
+  toRupees,
+  type PartnerTotals,
+  type SettlementComputation,
+} from './money.js';
+import { formatDateOnly } from './validation.js';
+import { describePartnershipVerdict } from '../domain/ledgerDomain.js';
+import { HttpError } from '../middleware/errorHandler.js';
 
-function dec(value: Prisma.Decimal | number): number {
+function dec(value: Prisma.Decimal): number {
   return toRupees(toPaise(value));
 }
 
-/// A DATE column has no time or zone; toISOString() would shift it across a day boundary for
-/// anyone east or west of UTC. The date a partner picked is the date they see back.
-function dateOnly(value: Date): string {
-  return `${value.getUTCFullYear()}-${String(value.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    value.getUTCDate(),
-  ).padStart(2, '0')}`;
+function exact(value: Prisma.Decimal): string {
+  return paiseToDecimalString(toPaise(value));
 }
 
-export function serializeGroup(group: Group) {
+export type LedgerMode = 'partnership' | 'individual';
+
+/// Which product this account is, and the ONLY place that decides it: the workspace type recorded
+/// when the account was created (0011), which never changes.
+///
+/// It used to be inferred - 'individual' on the membership, overridden to 'partnership' once a
+/// second member existed. Since anyone holding the 4-digit group code could become that second
+/// member, a stranger could turn somebody's private records account into a "partnership" with
+/// themselves in it. The type is now a fact, not a deduction, and an individual workspace cannot
+/// gain a member at all. A group with no workspace fails closed.
+export function workspaceTypeOf(group: { workspace?: { type: string } | null }): LedgerMode {
+  const type = group.workspace?.type;
+  if (type === 'partnership' || type === 'individual') return type;
+  throw new HttpError(403, 'This account is not set up for Ledger+.', 'NO_WORKSPACE');
+}
+
+/// An individual account's group is an implementation detail of sign-in. Its code, name and
+/// membership are never part of what the client is told.
+export function serializeGroup(group: Group, type: LedgerMode) {
   return {
     id: group.id,
-    code: group.code,
-    displayCode: formatGroupCode(group.code),
+    ...(type === 'partnership' ? { code: group.code, displayCode: formatGroupCode(group.code) } : {}),
     name: group.name,
     frozen: group.frozen,
     createdAt: group.createdAt.toISOString(),
@@ -49,7 +76,7 @@ export function serializePartner(member: LedgerMember & { user: User }) {
   };
 }
 
-export function serializeUser(user: User, group: Group) {
+export function serializeUser(user: User, group: Group, type: LedgerMode) {
   return {
     id: user.id,
     name: user.name,
@@ -57,8 +84,7 @@ export function serializeUser(user: User, group: Group) {
     initials: initialsOf(user.name),
     partnerCode: user.userCode ?? '',
     groupId: user.groupId,
-    groupCode: group.code,
-    displayGroupCode: formatGroupCode(group.code),
+    ...(type === 'partnership' ? { groupCode: group.code, displayGroupCode: formatGroupCode(group.code) } : {}),
   };
 }
 
@@ -67,18 +93,15 @@ export function serializeSession(session: LedgerSession) {
     id: session.id,
     seq: session.seq,
     status: session.status,
+    version: session.version,
     startedAt: session.startedAt.toISOString(),
     closedAt: session.closedAt ? session.closedAt.toISOString() : null,
   };
 }
 
 /// `ownerName` is denormalized in at read time rather than stored on the row: the ledger card
-/// needs a name, but the transaction's source of truth is the ownerId, and a partner who
-/// changes their name should not leave old entries showing the old one.
-export function serializeTransaction(
-  txn: LedgerTransaction,
-  names: Map<string, string>,
-) {
+/// needs a name, but the transaction's source of truth is the ownerId.
+export function serializeTransaction(txn: LedgerTransaction, names: Map<string, string>) {
   return {
     id: txn.id,
     sessionId: txn.sessionId,
@@ -88,13 +111,21 @@ export function serializeTransaction(
     type: txn.type as 'received' | 'expense',
     category: txn.category,
     amount: dec(txn.amount),
-    date: dateOnly(txn.date),
+    amountExact: exact(txn.amount),
+    date: formatDateOnly(txn.date),
     notes: txn.notes,
     createdById: txn.createdById,
     createdByName: names.get(txn.createdById) ?? 'Former partner',
-    /// True when one partner recorded this for the other. The UI surfaces it as
-    /// "recorded by X" so an entry on your side of the books always says who put it there.
+    /// True when one partner recorded this for the other.
     recordedOnBehalf: txn.createdById !== txn.ownerId,
+    /// Correction lineage. A reversal counts negatively in every total.
+    reversalOfId: txn.reversalOfId,
+    correctionOfId: txn.correctionOfId,
+    isReversal: txn.reversalOfId !== null,
+    reason: txn.reason,
+    clientTransactionId: txn.clientTransactionId,
+    /// 'online' | 'offline-sync'
+    source: txn.source,
     createdAt: txn.createdAt.toISOString(),
     updatedAt: txn.updatedAt.toISOString(),
     deletedById: txn.deletedById,
@@ -115,8 +146,17 @@ export function serializePartnerTotals(totals: PartnerTotals) {
   };
 }
 
-export function serializeSettlementComputation(result: SettlementComputation) {
+/// `viewerUserId` phrases the verdict for whoever is reading ("You pay Rahul ₹1,250"). The
+/// payer, payee and amount are the settlement engine's; nothing is recomputed here.
+export function serializeSettlementComputation(result: SettlementComputation, viewerUserId: string | null = null) {
   return {
+    verdict: {
+      status: result.from && result.to && result.amount > 0n ? ('payment_due' as const) : ('settled' as const),
+      payer: result.from,
+      payee: result.to,
+      amountExact: paiseToDecimalString(result.amount),
+      summary: describePartnershipVerdict({ payer: result.from, payee: result.to, amountPaise: result.amount }, viewerUserId),
+    },
     partners: result.partners.map(serializePartnerTotals),
     totalReceived: toRupees(result.totalReceived),
     totalExpense: toRupees(result.totalExpense),
@@ -125,6 +165,8 @@ export function serializeSettlementComputation(result: SettlementComputation) {
     from: result.from,
     to: result.to,
     amount: toRupees(result.amount),
+    amountExact: paiseToDecimalString(result.amount),
+    roundingResidualPaise: Number(result.roundingResidual),
   };
 }
 
@@ -146,6 +188,7 @@ export function serializeSettlement(settlement: LedgerSettlement) {
     toUserId: settlement.toUserId,
     toUserName: settlement.toUserName,
     amount: dec(settlement.amount),
+    amountExact: exact(settlement.amount),
     summary: settlement.summary,
     /// Whether the money actually moved, as opposed to merely having been calculated.
     paid: settlement.paidAt !== null,
@@ -155,20 +198,44 @@ export function serializeSettlement(settlement: LedgerSettlement) {
     amendmentCount: settlement.amendmentCount,
     amendedAt: settlement.amendedAt ? settlement.amendedAt.toISOString() : null,
     originalAmount: settlement.originalAmount === null ? null : dec(settlement.originalAmount),
+    version: settlement.version,
+    transactionDigest: settlement.transactionDigest,
+    sessionVersion: settlement.sessionVersion,
     createdAt: settlement.createdAt.toISOString(),
+  };
+}
+
+export function serializeRevision(revision: LedgerSettlementRevision) {
+  return {
+    version: revision.version,
+    totalReceived: dec(revision.totalReceived),
+    totalExpense: dec(revision.totalExpense),
+    totalProfit: dec(revision.totalProfit),
+    amount: dec(revision.amount),
+    amountExact: exact(revision.amount),
+    fromUserName: revision.fromUserName,
+    toUserName: revision.toUserName,
+    transactionDigest: revision.transactionDigest,
+    reason: revision.reason,
+    supersededById: revision.supersededById,
+    supersededAt: revision.supersededAt.toISOString(),
+    summary: revision.summary,
   };
 }
 
 /// A change waiting on the other partner. `isMine` is resolved server-side so the UI never
 /// has to work out whether to offer Approve/Reject or Withdraw.
-export function serializeApproval(
-  approval: LedgerApproval,
-  names: Map<string, string>,
-  viewerId: string,
-) {
+export function serializeApproval(approval: LedgerApproval, names: Map<string, string>, viewerId: string) {
   return {
     id: approval.id,
-    kind: approval.kind as 'close_session' | 'amend_settlement' | 'mark_paid' | 'edit_transaction',
+    kind: approval.kind as
+      | 'close_session'
+      | 'amend_settlement'
+      | 'mark_paid'
+      | 'unmark_paid'
+      | 'edit_transaction'
+      | 'delete_transaction'
+      | 'correct_transaction',
     status: approval.status,
     requestedById: approval.requestedById,
     requestedByName: names.get(approval.requestedById) ?? 'Former partner',
@@ -176,6 +243,9 @@ export function serializeApproval(
     settlementId: approval.settlementId,
     sessionId: approval.sessionId,
     transactionId: approval.transactionId,
+    boundVersion: approval.boundVersion,
+    boundDigest: approval.boundDigest,
+    reason: approval.reason,
     payload: approval.payload,
     isMine: approval.requestedById === viewerId,
   };

@@ -31,6 +31,8 @@ export function create(
     amount: string;
     originalAmount: string;
     summary: Prisma.InputJsonValue;
+    transactionDigest: string;
+    sessionVersion: number;
     createdById: string;
   },
   client: DbClient = prisma,
@@ -53,6 +55,8 @@ export function restamp(
     toUserName: string;
     amount: string;
     summary: Prisma.InputJsonValue;
+    transactionDigest: string;
+    sessionVersion: number;
     amendedAt: Date;
     amendmentCount: number;
     originalAmount: Prisma.Decimal | string;

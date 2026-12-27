@@ -1,47 +1,66 @@
 import type { Response } from 'express';
 
-// Real-time push, keyed by group code so a broadcast can only ever reach devices inside the
-// same partnership. Same shape as the Trackmarg transport app's channel.
+// Real-time push. Two scopes:
+//   * group - partnership changes, which every partner of the group may see;
+//   * user  - changes to one user's PRIVATE individual records, which their partner must not even
+//             learn happened. Only that user's own streams receive these.
+// Keyed by ids, never by group code (which support can change and later reassign).
 const clientsByGroup = new Map<string, Set<Response>>();
+const clientsByUser = new Map<string, Set<Response>>();
 
-export function subscribe(groupCode: string, res: Response): void {
-  if (!clientsByGroup.has(groupCode)) clientsByGroup.set(groupCode, new Set());
-  clientsByGroup.get(groupCode)!.add(res);
+function add(map: Map<string, Set<Response>>, key: string, res: Response): void {
+  if (!map.has(key)) map.set(key, new Set());
+  map.get(key)!.add(res);
 }
 
-export function unsubscribe(groupCode: string, res: Response): void {
-  const clients = clientsByGroup.get(groupCode);
+function remove(map: Map<string, Set<Response>>, key: string, res: Response): void {
+  const clients = map.get(key);
   if (!clients) return;
   clients.delete(res);
-  // Drop the empty set rather than leaving it behind - otherwise the map grows by one entry
-  // per group that has ever connected and never shrinks.
-  if (clients.size === 0) clientsByGroup.delete(groupCode);
+  if (clients.size === 0) map.delete(key);
+}
+
+export function subscribe(groupId: string, res: Response, userId?: string): void {
+  add(clientsByGroup, groupId, res);
+  if (userId) add(clientsByUser, userId, res);
+}
+
+export function unsubscribe(groupId: string, res: Response, userId?: string): void {
+  remove(clientsByGroup, groupId, res);
+  if (userId) remove(clientsByUser, userId, res);
+}
+
+export function subscriberCount(groupId: string): number {
+  return clientsByGroup.get(groupId)?.size ?? 0;
 }
 
 export type LedgerEvent =
   | 'ledger-changed'
   | 'session-changed'
   | 'partner-joined'
-  // Pushed by the support console. The frozen one locks every open device immediately; the
-  // unfrozen one is why /events stays reachable while frozen at all.
   | 'account-frozen'
   | 'account-unfrozen';
 
-export function broadcast(
-  groupCode: string,
-  event: LedgerEvent,
-  payload: Record<string, unknown> = {},
-): void {
-  const clients = clientsByGroup.get(groupCode);
+export type UserEvent = 'individual-changed';
+
+function write(clients: Set<Response> | undefined, event: string, payload: Record<string, unknown>): void {
   if (!clients) return;
   const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of clients) res.write(data);
 }
 
-/// Identifies the browser tab that caused a change, so it can ignore the echo of its own
-/// event. Without this the device that saved a transaction refreshed twice: once because it
-/// knew it had saved, and again when its own broadcast came back to it.
+/// Called only after the change has committed.
+export function broadcast(groupId: string, event: LedgerEvent, payload: Record<string, unknown> = {}): void {
+  write(clientsByGroup.get(groupId), event, payload);
+}
+
+/// Called only after the change has committed. Reaches only the given user's own streams.
+export function broadcastToUser(userId: string, event: UserEvent, payload: Record<string, unknown> = {}): void {
+  write(clientsByUser.get(userId), event, payload);
+}
+
+/// Identifies the browser tab that caused a change, so it can ignore the echo of its own event.
 export function actorOf(req: { headers: Record<string, unknown> }): string {
   const header = req.headers['x-ledger-client'];
-  return typeof header === 'string' ? header : '';
+  return typeof header === 'string' ? header.slice(0, 64) : '';
 }

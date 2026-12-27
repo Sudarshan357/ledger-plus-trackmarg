@@ -1,6 +1,7 @@
 import { useApp } from '../../state/AppContext';
 import { Avatar, PageHead, SectionLabel, Spinner } from '../../components/ui';
 import { formatDateShort } from '../../lib/format';
+import { InviteCard } from '../../components/InviteCard';
 
 export function ManagePartnersScreen() {
   const { me } = useApp();
@@ -17,7 +18,7 @@ export function ManagePartnersScreen() {
           </div>
           <p style={{ color: 'var(--text-muted)', fontSize: 14, textAlign: 'center', margin: 0 }}>
             {me.partners.length < 2
-              ? 'Share this code with your partner so they can join this ledger.'
+              ? 'Your partner signs in with this code. To join, they need an invite link from you.'
               : 'Both partners are connected to this ledger.'}
           </p>
         </div>
@@ -65,15 +66,7 @@ export function ManagePartnersScreen() {
           );
         })}
 
-        {me.partners.length < 2 && (
-          <div className="card">
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>Waiting for your partner</div>
-            <p style={{ color: 'var(--text-muted)', fontSize: 15, margin: 0 }}>
-              They should install Ledger+, choose <strong>Join with a group code</strong>, and
-              enter <strong>{me.group.displayCode}</strong>.
-            </p>
-          </div>
-        )}
+        {me.partners.length < 2 && <InviteCard />}
 
         <div className="card">
           <div style={{ fontWeight: 700, marginBottom: 6 }}>Permissions</div>

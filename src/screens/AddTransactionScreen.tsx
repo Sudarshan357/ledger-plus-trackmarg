@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { ApiError } from '../api/client';
+import { ApiError, newIdempotencyKey, normalizeAmountInput } from '../api/client';
 import { useApp } from '../state/AppContext';
+import { useSync } from '../state/SyncContext';
 import { categoriesFor } from '../lib/categories';
 import { todayIso } from '../lib/format';
 import { Avatar, ConfirmSheet, ErrorText, PageHead, Spinner } from '../components/ui';
@@ -16,7 +17,8 @@ export function AddTransactionScreen() {
   const navigate = useNavigate();
   const { id } = useParams<{ id?: string }>();
   const isEdit = Boolean(id);
-  const { me, transactions, addTransaction, updateTransaction } = useApp();
+  const { me, transactions, updateTransaction } = useApp();
+  const { queuePartnershipEntry } = useSync();
 
   // Only the current session's own list is searched - the same scope the Ledger screen's
   // delete button already restricts itself to, since a settled session is history.
@@ -40,6 +42,9 @@ export function AddTransactionScreen() {
   // transaction list not loaded yet) still ends up prefilled once it arrives.
   const [seeded, setSeeded] = useState(!isEdit);
   const amountRef = useRef<HTMLInputElement>(null);
+  // One key for this form's save. A retry after a lost response reuses it, so the server replays
+  // the original result instead of recording the entry twice.
+  const idempotencyKey = useRef(newIdempotencyKey());
 
   useEffect(() => {
     amountRef.current?.focus({ preventScroll: true });
@@ -48,7 +53,7 @@ export function AddTransactionScreen() {
   useEffect(() => {
     if (!isEdit || seeded || !existing) return;
     setType(existing.type);
-    setAmount(String(existing.amount));
+    setAmount(existing.amountExact);
     setCategory(existing.category);
     setDate(existing.date);
     setNotes(existing.notes);
@@ -97,22 +102,22 @@ export function AddTransactionScreen() {
     setCategory(categoriesFor(next)[0]);
   };
 
-  const numericAmount = Number(amount);
-  const canSave = amount !== '' && Number.isFinite(numericAmount) && numericAmount > 0 && !busy;
+  // The amount stays a string end to end; it is only tidied ("0100" -> "100"), never converted to
+  // a floating-point number.
+  const exactAmount = normalizeAmountInput(amount);
+  const canSave = exactAmount !== null && !busy;
 
   const save = async () => {
-    if (!canSave) return;
+    if (!canSave || exactAmount === null) return;
     setBusy(true);
     setError(null);
     try {
       if (isEdit && existing) {
-        const { applied } = await updateTransaction(existing.id, {
-          type,
-          category,
-          amount: numericAmount,
-          date,
-          notes: notes.trim(),
-        });
+        const { applied } = await updateTransaction(
+          existing.id,
+          { type, category, amount: exactAmount, date, notes: notes.trim() },
+          idempotencyKey.current,
+        );
         if (applied) {
           navigate(-1);
         } else {
@@ -122,7 +127,17 @@ export function AddTransactionScreen() {
           setBusy(false);
         }
       } else {
-        await addTransaction({ type, category, amount: numericAmount, date, notes: notes.trim(), ownerId: effectiveOwnerId });
+        // Saved to this device first, then synced: an entry is never lost to a dropped connection
+        // or a closed app. It shows as "Pending sync" until the server confirms it.
+        await queuePartnershipEntry({
+          type,
+          category,
+          amount: exactAmount,
+          date,
+          notes: notes.trim(),
+          ownerId: effectiveOwnerId,
+          ownerName,
+        });
         navigate(-1);
       }
     } catch (err) {
@@ -206,8 +221,12 @@ export function AddTransactionScreen() {
               placeholder="0"
               onChange={(e) => {
                 const next = e.target.value.replace(/[^0-9.]/g, '');
-                // At most one decimal point and two paise digits.
-                if (/^\d*\.?\d{0,2}$/.test(next)) setAmount(next);
+                // At most one decimal point, two paise digits, and twelve rupee digits.
+                if (/^[0-9]{0,12}\.?[0-9]{0,2}$/.test(next)) {
+                  setAmount(next);
+                  // A different amount is a different save: a stale key would be refused.
+                  idempotencyKey.current = newIdempotencyKey();
+                }
               }}
             />
           </div>

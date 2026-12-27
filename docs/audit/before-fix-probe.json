@@ -1,0 +1,32 @@
+{
+  "_what": "Attacks run with supertest against the ORIGINAL code on PostgreSQL 17.10 (embedded), before any fix. Produced by a temporary probe test that has since been replaced by asserting suites.",
+  "closedSessionPatch": { "status": 200, "settlementAmountStored": "1000", "rowAmountNow": "999999" },
+  "closedSessionDelete": { "softDelete": 200, "permanentDelete": 200, "rowStillExists": false },
+  "duplicatePostRowsCreated": 2,
+  "moneyCoercion": {
+    "\"1.005\"": "ACCEPTED as 1",
+    "\"1e3\"": "ACCEPTED as 1000",
+    "\"0x10\"": "ACCEPTED as 16",
+    "\" 100 \"": "ACCEPTED as 100",
+    "true": "ACCEPTED as 1",
+    "\"0.001\"": "rejected 500",
+    "1.005": "ACCEPTED as 1"
+  },
+  "invalidDates": {
+    "2026-02-31": "ACCEPTED as 2026-03-03",
+    "2025-02-29": "ACCEPTED as 2025-03-01",
+    "0050-01-01": "ACCEPTED as 1950-01-01"
+  },
+  "staleApproval": {
+    "requestPayload": { "sessionSeq": 2, "transactionCount": 11 },
+    "approveStatus": 200,
+    "settledTransactionCount": 12
+  },
+  "unilateralUnmarkPaid": 200,
+  "amendPaidSettlement": { "approveStatus": 200, "stillMarkedPaid": true, "amountNow": "385577.5", "originalAmount": "388077.5" },
+  "queryTokenOnNormalRoute": 200,
+  "deleteAfterWindowBypass": { "editStatus": 202, "deleteStatus": 200 },
+  "corsAllowOrigin": "*",
+  "createCloseRace": { "iterations": 25, "closedSessions": 25, "sessionsWithTransactionsMissingFromSettlement": 22 },
+  "auditSurvivesGroupDeletion": { "before": 76, "after": 0 }
+}

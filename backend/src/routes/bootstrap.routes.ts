@@ -30,7 +30,27 @@ export const bootstrapRouter = Router();
 /// This is simply the one the app itself calls.
 bootstrapRouter.get('/', async (req, res, next) => {
   try {
-    const { user, group, groupId, member } = auth(req);
+    const { user, group, groupId, member, workspaceType } = auth(req);
+
+    // An individual account gets its own identity and nothing of the partnership machinery its
+    // sign-in happens to sit on: no code, no partners, no shared ledger, no approvals. The shape
+    // is kept so the client reads one contract; the partnership parts are simply empty.
+    if (workspaceType === 'individual') {
+      const session = await ledgerSessionsRepo.ensureActive(groupId);
+      const empty = computeSettlement([], []);
+      res.json({
+        user: serializeUser(user, group, 'individual'),
+        group: serializeGroup(group, 'individual'),
+        mode: 'individual',
+        role: member.role,
+        partners: [],
+        session: serializeSession(session),
+        overview: { session: serializeSession(session), ...serializeSettlementComputation(empty, user.id), transactionCount: 0 },
+        transactions: [],
+        pendingApproval: null,
+      });
+      return;
+    }
 
     // The session must be resolved before transactions can be read against it, but partners
     // are independent - so the two chains overlap rather than queue up.
@@ -50,14 +70,17 @@ bootstrapRouter.get('/', async (req, res, next) => {
     );
 
     res.json({
-      user: serializeUser(user, group),
-      group: serializeGroup(group),
+      user: serializeUser(user, group, 'partnership'),
+      group: serializeGroup(group, 'partnership'),
+      // Which product this account is - the workspace type, never inferred. The app routes its
+      // navigation off this, and the server enforces the same boundary on every route.
+      mode: 'partnership',
       role: member.role,
       partners: members.map(serializePartner),
       session: serializeSession(session),
       overview: {
         session: serializeSession(session),
-        ...serializeSettlementComputation(computation),
+        ...serializeSettlementComputation(computation, user.id),
         transactionCount: rows.length,
       },
       transactions: rows.map((row) => serializeTransaction(row, names)),

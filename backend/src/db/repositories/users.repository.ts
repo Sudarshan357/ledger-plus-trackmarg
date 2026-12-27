@@ -1,7 +1,8 @@
-import type { User, Group, LedgerMember } from '@prisma/client';
+import type { User, Group, LedgerMember, Workspace } from '@prisma/client';
 import { prisma, type DbClient } from '../prisma.js';
 
-export type UserWithGroup = User & { group: Group; ledgerMember: LedgerMember | null };
+export type GroupWithWorkspace = Group & { workspace: Workspace | null };
+export type UserWithGroup = User & { group: GroupWithWorkspace; ledgerMember: LedgerMember | null };
 
 export function findByGroupAndPhone(
   groupId: string,
@@ -24,7 +25,7 @@ export function findActiveByIdAndGroup(
 ): Promise<UserWithGroup | null> {
   return client.user.findFirst({
     where: { id, groupId, active: true },
-    include: { group: true, ledgerMember: true },
+    include: { group: { include: { workspace: true } }, ledgerMember: true },
   });
 }
 
@@ -34,6 +35,36 @@ export function findActiveByGroupAndPhone(
   client: DbClient = prisma,
 ): Promise<User | null> {
   return client.user.findFirst({ where: { groupId, phone, active: true } });
+}
+
+/// The sign-in lookup for the group-code path: Ledger+ members of that group only, for the same
+/// reason as findActiveByPhone below.
+export function findActiveLedgerUserByGroupAndPhone(
+  groupId: string,
+  phone: string,
+  client: DbClient = prisma,
+): Promise<User | null> {
+  return client.user.findFirst({ where: { groupId, phone, active: true, ledgerMember: { groupId } } });
+}
+
+/// Every active account registered against one phone number, across groups.
+///
+/// Phone numbers are unique per GROUP, not globally - the same person can be a partner in one
+/// partnership and keep individual records in their own. Sign-in without a group code therefore
+/// has to consider all of them and let the PIN pick, which is why this returns a list and the
+/// caller refuses to guess when more than one PIN matches. Ordered oldest first so the outcome
+/// does not depend on how the database happened to return rows.
+///
+/// Ledger+ accounts only. A User row with no Ledger+ membership (a transport-app account in a
+/// shared database) is never a sign-in candidate here: its PIN must not be testable through this
+/// app, and it could never have opened a session anyway.
+export function findActiveByPhone(phone: string, client: DbClient = prisma): Promise<Array<User & { group: GroupWithWorkspace }>> {
+  return client.user.findMany({
+    where: { phone, active: true, ledgerMember: { isNot: null } },
+    include: { group: { include: { workspace: true } } },
+    orderBy: { createdAt: 'asc' },
+    take: 10,
+  });
 }
 
 export async function existsByUserCode(code: string, client: DbClient = prisma): Promise<boolean> {

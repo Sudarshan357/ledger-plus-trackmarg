@@ -1,5 +1,7 @@
-import type { Session } from '@prisma/client';
+import type { LedgerImpersonation, Session } from '@prisma/client';
 import { prisma, type DbClient } from '../prisma.js';
+
+export type SessionWithImpersonation = Session & { impersonation: LedgerImpersonation | null };
 
 export function create(
   data: {
@@ -8,6 +10,9 @@ export function create(
     expiresAt: Date;
     userAgent?: string | null;
     ip?: string | null;
+    authMethod: string;
+    scope: string;
+    reauthAt: Date | null;
   },
   client: DbClient = prisma,
 ): Promise<Session> {
@@ -19,10 +24,15 @@ export function create(
 export function findActiveByTokenHash(
   tokenHash: string,
   client: DbClient = prisma,
-): Promise<Session | null> {
+): Promise<SessionWithImpersonation | null> {
   return client.session.findFirst({
     where: { tokenHash, revokedAt: null, expiresAt: { gt: new Date() } },
+    include: { impersonation: true },
   });
+}
+
+export function findActiveById(id: string, client: DbClient = prisma): Promise<Session | null> {
+  return client.session.findFirst({ where: { id, revokedAt: null, expiresAt: { gt: new Date() } } });
 }
 
 export async function revokeByTokenHash(tokenHash: string, client: DbClient = prisma): Promise<void> {

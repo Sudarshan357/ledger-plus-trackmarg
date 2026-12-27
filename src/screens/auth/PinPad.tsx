@@ -23,6 +23,10 @@ export function PinPad({
   // a laptop should not have to click twelve buttons.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // Keys typed into a text field (a phone number beside the keypad) belong to that field, not
+      // the PIN - otherwise typing the number also typed it into the PIN, and Backspace ate both.
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
       if (/^[0-9]$/.test(event.key)) {
         if (value.length < maxLength) onChange(value + event.key);
       } else if (event.key === 'Backspace') {

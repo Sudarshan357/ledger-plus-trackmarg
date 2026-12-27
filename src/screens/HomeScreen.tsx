@@ -1,13 +1,18 @@
 import { useNavigate } from 'react-router-dom';
 import { useApp } from '../state/AppContext';
+import { useSync } from '../state/SyncContext';
 import { formatCompact, formatRupees, formatSignedFull } from '../lib/format';
 import { Avatar, Empty, SectionLabel, Spinner } from '../components/ui';
 import { ApprovalBanner } from '../components/ApprovalBanner';
+import { InviteCard } from '../components/InviteCard';
 import { BranchIcon, ChevronRightIcon, PlusIcon, SwapIcon } from '../components/Icons';
 
 export function HomeScreen() {
   const navigate = useNavigate();
   const { me, overview, pendingApproval } = useApp();
+  const { ops } = useSync();
+  // Partnership settlement maths stays on the server, so unsynced entries are counted, not added.
+  const pendingPartnership = ops.filter((o) => o.kind === 'partnership.entry.create' && o.status !== 'synced').length;
 
   if (!me || !overview) return <Spinner />;
 
@@ -69,19 +74,15 @@ export function HomeScreen() {
             <SwapIcon size={20} />
           </span>
           <span className="settle-text">
-            {settled ? (
-              <>
-                <span className="settle-who">All square</span>
-                <span className="settle-amount">Nothing to settle right now</span>
-              </>
-            ) : (
-              <>
-                <span className="settle-who">
-                  {overview.from!.name} needs to send {overview.to!.name}
-                </span>
-                <span className="settle-amount">{formatRupees(overview.amount)}</span>
-              </>
-            )}
+            {/* The server's verdict, phrased for whoever is reading: "You pay Rahul ₹1,250". */}
+            <span className="settle-who">
+              {overview.verdict?.summary ??
+                (settled ? 'Settled — no payment required' : `${overview.from!.name} pays ${overview.to!.name} ${formatRupees(overview.amount)}`)}
+            </span>
+            <span className="settle-amount">
+              {settled ? 'Nothing to settle right now' : 'Final settlement for this session'}
+              {pendingPartnership > 0 && ` · ${pendingPartnership} ${pendingPartnership === 1 ? 'entry' : 'entries'} pending sync, not yet included`}
+            </span>
           </span>
           <ChevronRightIcon className="row-chevron" />
         </button>
@@ -130,15 +131,7 @@ export function HomeScreen() {
           ))
         )}
 
-        {me.partners.length < 2 && (
-          <div className="card" style={{ marginTop: 12 }}>
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>Invite your partner</div>
-            <p style={{ color: 'var(--text-muted)', fontSize: 15, margin: '0 0 12px' }}>
-              Share this Trackmarg group code so they can join the same ledger.
-            </p>
-            <div className="group-code">{group.displayCode}</div>
-          </div>
-        )}
+        {me.partners.length < 2 && <InviteCard style={{ marginTop: 12 }} />}
       </div>
 
       <button className="fab" onClick={() => navigate('/add')} aria-label="Add transaction">

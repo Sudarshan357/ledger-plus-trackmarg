@@ -13,6 +13,7 @@ import { BottomNav } from './components/BottomNav';
 import { Spinner } from './components/ui';
 import { WelcomeScreen } from './screens/auth/WelcomeScreen';
 import { LockScreen } from './screens/auth/LockScreen';
+import { SecurityScreen } from './screens/settings/SecurityScreen';
 import { FrozenScreen } from './screens/FrozenScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { LedgerScreen } from './screens/LedgerScreen';
@@ -31,11 +32,41 @@ import { SupportConsole } from './screens/SupportConsole';
 import { UpdateBanner } from './components/UpdateBanner';
 import { OfflineBanner } from './components/OfflineBanner';
 import { useAppUpdate } from './lib/version';
+import { SyncProvider } from './state/SyncContext';
+import { SyncStatusBar } from './components/SyncStatusBar';
+import { PeopleScreen } from './screens/PeopleScreen';
+import { PersonScreen } from './screens/PersonScreen';
+import { AddLedgerScreen } from './screens/AddLedgerScreen';
+import { AddPersonScreen } from './screens/AddPersonScreen';
+import { IndividualHomeScreen } from './screens/IndividualHomeScreen';
+import { IndividualExportScreen } from './screens/IndividualExportScreen';
+import { AddIndividualEntryScreen } from './screens/AddIndividualEntryScreen';
+import { SyncReviewScreen } from './screens/SyncReviewScreen';
+import { takePostAuthLanding } from './lib/postAuth';
 
-// The four tabbed screens keep the bottom bar; anything pushed on top of them (Add
-// Transaction, Record Settle, the Settings sub-pages) is full-screen with its own header, so
-// the nav does not compete with the action the user is in the middle of.
-const TABBED = ['/', '/ledger', '/reports', '/settings'];
+// The tabbed screens keep the bottom bar; anything pushed on top of them (Add Transaction,
+// Record Settle, the Settings sub-pages) is full-screen with its own header, so the nav does not
+// compete with the action the user is in the middle of.
+const TABBED = ['/', '/ledger', '/people', '/reports', '/settings'];
+
+// Screens that only exist in a partnership: a shared ledger of transactions, reports built on
+// its categories, recording a settlement between two partners, and the partner-management and
+// settlement pages under Settings.
+//
+// An individual account is sent Home from any of them. This is a guard, not the mechanism - the
+// navigation never offers these - but a typed URL, a stale bookmark or a back button reaching
+// one would otherwise put partnership screens in front of someone who has no partnership, which
+// is the whole class of bug this separation exists to end.
+const PARTNERSHIP_ONLY = [
+  '/ledger',
+  '/reports',
+  '/add',
+  '/settle',
+  '/add-ledger',
+  '/settings/partners',
+  '/settings/deleted',
+  '/settings/settlements',
+];
 
 /// A single-page app keeps the window's scroll position across navigations, so opening Add
 /// Transaction from halfway down a long ledger landed you halfway down the form. Going
@@ -69,11 +100,12 @@ function ScrollBehaviour() {
 }
 
 function Shell() {
-  const { status } = useApp();
-  const update = useAppUpdate();
+  const { status, me } = useApp();
+  const update = useAppUpdate(status === 'ready');
   const location = useLocation();
   const navigate = useNavigate();
   const wasReady = useRef(false);
+  const individual = me?.mode === 'individual';
 
   // Signing in, unlocking with the PIN, or being handed an account by support all land on the
   // dashboard. Without this the app resumes wherever it happened to be when it locked - open
@@ -84,12 +116,22 @@ function Shell() {
   useEffect(() => {
     if (status === 'ready' && !wasReady.current) {
       wasReady.current = true;
+      // ...unless they came in through "Create an individual record", which asked for People.
       // replace, not push: the lock screen must not be somewhere Back can return to.
-      navigate('/', { replace: true });
+      navigate(takePostAuthLanding() ?? '/', { replace: true });
     } else if (status !== 'ready') {
       wasReady.current = false;
     }
   }, [status, navigate]);
+
+  // A partnership screen reached any other way - typed, bookmarked, or through history - sends
+  // an individual account Home rather than rendering it.
+  useEffect(() => {
+    if (!individual) return;
+    if (PARTNERSHIP_ONLY.some((path) => location.pathname === path || location.pathname.startsWith(`${path}/`))) {
+      navigate('/', { replace: true });
+    }
+  }, [individual, location.pathname, navigate]);
 
   if (update.required) return <UpdateBanner update={update} />;
 
@@ -111,9 +153,19 @@ function Shell() {
       <ScrollBehaviour />
       <UpdateBanner update={update} />
       <OfflineBanner />
+      <SyncStatusBar />
       <Routes>
-        <Route path="/" element={<HomeScreen />} />
+        {/* Two products, two dashboards - chosen by what the account IS, never by the path. */}
+        <Route path="/" element={individual ? <IndividualHomeScreen /> : <HomeScreen />} />
         <Route path="/ledger" element={<LedgerScreen />} />
+        <Route path="/people" element={<PeopleScreen />} />
+        {/* Before /people/:id, or "new" would be read as somebody's id. */}
+        <Route path="/people/new" element={<AddPersonScreen />} />
+        <Route path="/people/:id" element={<PersonScreen />} />
+        <Route path="/people/:id/add" element={<AddIndividualEntryScreen />} />
+        <Route path="/add-ledger" element={<AddLedgerScreen />} />
+        <Route path="/settings/export" element={<IndividualExportScreen />} />
+        <Route path="/sync" element={<SyncReviewScreen />} />
         <Route path="/reports" element={<ReportsScreen />} />
         <Route path="/settings" element={<SettingsScreen />} />
 
@@ -126,12 +178,13 @@ function Shell() {
         <Route path="/settings/settlements" element={<SettlementListScreen />} />
         <Route path="/settings/settlements/:id" element={<SettlementDetailScreen />} />
         <Route path="/settings/pin" element={<ChangePinScreen />} />
+        <Route path="/settings/security" element={<SecurityScreen />} />
 
-        {/* No 404 page - an unknown path in a four-tab app is a mistake, not a destination. */}
+        {/* No 404 page - an unknown path in a five-tab app is a mistake, not a destination. */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
 
-      {TABBED.includes(location.pathname) && <BottomNav />}
+      {TABBED.includes(location.pathname) && <BottomNav mode={me?.mode ?? 'partnership'} />}
     </div>
   );
 }
@@ -167,7 +220,9 @@ export default function App() {
   return (
     <BrowserRouter>
       <AppProvider>
-        <Shell />
+        <SyncProvider>
+          <Shell />
+        </SyncProvider>
       </AppProvider>
     </BrowserRouter>
   );

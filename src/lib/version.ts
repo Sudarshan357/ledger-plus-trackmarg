@@ -72,7 +72,9 @@ export interface UpdateState {
   openPermissionSettings: () => void;
 }
 
-export function useAppUpdate(): UpdateState {
+/// unlocked: whether the app is past the lock screen right now. Only then does applying a web
+/// update carry the unlock across the reload.
+export function useAppUpdate(unlocked: boolean): UpdateState {
   const [server, setServer] = useState<ServerVersion | null>(null);
   const [installedCode, setInstalledCode] = useState<number | null>(null);
   const [phase, setPhase] = useState<UpdatePhase>('idle');
@@ -152,14 +154,16 @@ export function useAppUpdate(): UpdateState {
   }, [phase]);
 
   const applyWeb = useCallback(() => {
-    // The user was already past the lock screen and just chose this, so re-asking for the PIN
-    // on the other side of a reload is friction with no security value. One-shot, per tab.
-    grantUnlock();
+    // When the user was already past the lock screen and chose this, re-asking for the PIN on the
+    // other side of a reload is friction with no security value. One-shot, per tab. Only then: a
+    // required update is also offered on the lock screen, and granting the unlock from there let
+    // anyone holding a locked device walk past the PIN by tapping Update (audit M-6).
+    if (unlocked) grantUnlock();
     // A plain reload is enough because index.html is served no-cache and every asset is
     // content-hashed (see backend/src/static.ts). localStorage survives, so the session,
     // theme and group all come back exactly as they were.
     window.location.reload();
-  }, []);
+  }, [unlocked]);
 
   const applyNative = useCallback(async () => {
     if (!release?.apkUrl || busy.current) return;

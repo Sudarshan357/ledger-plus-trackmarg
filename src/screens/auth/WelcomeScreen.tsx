@@ -1,30 +1,68 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ApiError } from '../../api/client';
 import { useApp } from '../../state/AppContext';
 import { ErrorText } from '../../components/ui';
 import { BackToTrackmarg } from '../../components/BackToTrackmarg';
+import { setPostAuthLanding } from '../../lib/postAuth';
 import { PinDots, PinPad } from './PinPad';
 
-type Mode = 'choose' | 'create' | 'join' | 'login';
+/// Paths through this screen:
+///   choose      the front door: sign in, or start / join / keep individual records
+///   signin      phone number + PIN (+ which account, when they open more than one)
+///   create, join, individual   sign-up: details, then a PIN chosen and confirmed
+type Mode = 'choose' | 'signin' | 'create' | 'join' | 'individual';
 type Step = 'details' | 'pin' | 'confirm';
 
-/// First-run and returning-user entry. One screen handles all four paths (start a
-/// partnership, join one with a code, sign in again) because they differ only in which
-/// fields are collected before the same PIN step.
+/// One of the accounts a phone number and PIN opened, as the server lists them.
+interface AccountChoice {
+  id: string;
+  type: 'partnership' | 'individual';
+  name: string;
+  createdAt: string;
+}
+
+/// The token from a pasted invite: either the bare token or the whole link.
+function extractInvite(value: string): string {
+  const fromLink = /[?&]invite=([A-Za-z0-9_-]+)/.exec(value);
+  return fromLink ? fromLink[1] : value.trim();
+}
+
+function inviteFromAddress(): string {
+  const match = /[?&]invite=([A-Za-z0-9_-]+)/.exec(window.location.hash || window.location.search);
+  return match ? match[1] : '';
+}
+
+/// First-run and returning-user entry. An account signs in with its phone number and PIN.
 export function WelcomeScreen() {
-  const { register, login } = useApp();
-  const [mode, setMode] = useState<Mode>('choose');
+  const { register, signIn } = useApp();
+  const [inviteToken, setInviteToken] = useState(() => inviteFromAddress());
+  const [mode, setMode] = useState<Mode>(() => (inviteFromAddress() ? 'join' : 'choose'));
   const [step, setStep] = useState<Step>('details');
 
   const [name, setName] = useState('');
   const [businessName, setBusinessName] = useState('');
   const [phone, setPhone] = useState('');
-  const [groupCode, setGroupCode] = useState('');
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
+  // Sign-in, when the phone number and PIN open more than one account: which one.
+  const [choices, setChoices] = useState<AccountChoice[] | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // An invite link opened while this screen is already showing changes only the address's hash -
+  // no reload - so the link's token has to be picked up here, or the join form would stay empty.
+  useEffect(() => {
+    const onHash = () => {
+      const invite = inviteFromAddress();
+      if (!invite) return;
+      setInviteToken(invite);
+      setMode('join');
+      setStep('details');
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const reset = (next: Mode) => {
     setMode(next);
@@ -32,84 +70,186 @@ export function WelcomeScreen() {
     setError(null);
     setPin('');
     setConfirmPin('');
+    setChoices(null);
   };
 
-  const detailsValid = () => {
-    if (mode === 'login') return /^[0-9]{10,15}$/.test(phone) && groupCode.trim().length >= 4;
-    if (!name.trim()) return false;
-    if (!/^[0-9]{10,15}$/.test(phone)) return false;
-    if (mode === 'join') return groupCode.trim().length >= 4;
-    return true;
-  };
-
-  const submit = async () => {
+  const run = async (fn: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     try {
-      if (mode === 'login') {
-        await login({ groupCode, phone, pin });
-      } else {
-        await register({
-          mode: mode === 'create' ? 'create' : 'join',
-          name: name.trim(),
-          phone,
-          pin,
-          confirmPin,
-          groupCode,
-          businessName: businessName.trim(),
-        });
-      }
+      await fn();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.');
-      // Send them back to the PIN step with it cleared, rather than stranding them on a
-      // confirm screen whose value is already wrong.
-      setPin('');
-      setConfirmPin('');
-      setStep('pin');
     } finally {
       setBusy(false);
     }
   };
 
-  // ── Choose path ──────────────────────────────────────────────────────────
+  const phoneValid = /^[0-9]{10,15}$/.test(phone);
+  const detailsValid = () => {
+    if (!name.trim() || !phoneValid) return false;
+    if (mode === 'join') return extractInvite(inviteToken).length >= 20;
+    return true;
+  };
+
+  /// Sign-up's last step: the account is made with its PIN.
+  const finishSignUp = () =>
+    run(async () => {
+      // They asked for People, so that is where they should arrive. Set before the await: the
+      // Shell reads it the moment registration flips the app to ready.
+      if (mode === 'individual') setPostAuthLanding('/people');
+      try {
+        await register({
+          mode: mode === 'join' ? 'join' : 'create',
+          ledgerMode: mode === 'individual' ? 'individual' : 'partnership',
+          name: name.trim(),
+          phone,
+          inviteToken: mode === 'join' ? extractInvite(inviteToken) : undefined,
+          businessName: businessName.trim(),
+          pin,
+          confirmPin,
+        });
+      } catch (err) {
+        // Back to the start of the PIN step, cleared, rather than stranded on a confirm screen.
+        setPin('');
+        setConfirmPin('');
+        setStep('pin');
+        throw err;
+      }
+    });
+
+  // ── Front door ───────────────────────────────────────────────────────────
   if (mode === 'choose') {
     return (
       <div className="auth">
         <BackToTrackmarg />
         <h1 className="auth-logo">Ledger+</h1>
-        <p className="auth-tag">Partnership accounting, powered by Trackmarg.</p>
+        <p className="auth-tag">Keep track of money, together or individually.</p>
 
-        <button className="btn" onClick={() => reset('create')}>
-          Start a new partnership
-        </button>
-        <div style={{ height: 10 }} />
-        <button className="btn btn--ghost" onClick={() => reset('join')}>
-          Join with a group code
-        </button>
-
-        <p style={{ textAlign: 'center', marginTop: 28, color: 'var(--text-muted)' }}>
-          Already registered?{' '}
-          <button className="link-button" onClick={() => reset('login')}>
+        <section className="auth-section">
+          <h2 className="auth-section-title">Already have an account?</h2>
+          <p className="auth-section-body">Sign in with your phone number and PIN.</p>
+          <button className="btn" onClick={() => reset('signin')}>
             Sign in
           </button>
-        </p>
+        </section>
+
+        <section className="auth-section">
+          <h2 className="auth-section-title">Partnership</h2>
+          <p className="auth-section-body">Manage a shared ledger with another Ledger+ user.</p>
+          <button className="btn btn--ghost" onClick={() => reset('create')}>
+            Start a new partnership
+          </button>
+          <div style={{ height: 10 }} />
+          <button className="btn btn--ghost" onClick={() => reset('join')}>
+            Join with an invite link
+          </button>
+        </section>
+
+        <section className="auth-section">
+          <h2 className="auth-section-title">Individual record</h2>
+          <p className="auth-section-body">Keep private records for friends, relatives, customers, and others.</p>
+          <button className="btn btn--ghost" onClick={() => reset('individual')}>
+            Create an individual record
+          </button>
+        </section>
       </div>
     );
   }
 
-  // ── PIN steps ────────────────────────────────────────────────────────────
+  // ── Sign in: phone number + PIN ──────────────────────────────────────────
+  if (mode === 'signin') {
+    const ready = phoneValid && pin.length >= 4;
+    const submit = (accountId?: string) => {
+      if (!ready || busy) return;
+      void run(async () => {
+        try {
+          await signIn(accountId ? { phone, pin, accountId } : { phone, pin });
+        } catch (err) {
+          // The number and PIN open more than one account: keep the PIN, and ask which.
+          const listed = err instanceof ApiError && err.code === 'GROUP_CODE_REQUIRED' ? err.body?.accounts : undefined;
+          if (Array.isArray(listed) && listed.length > 0) {
+            setChoices(listed as AccountChoice[]);
+            return;
+          }
+          setPin('');
+          throw err;
+        }
+      });
+    };
+
+    if (choices) {
+      return (
+        <div className="auth">
+          <BackToTrackmarg />
+          <h1 style={{ fontSize: 26, fontWeight: 800, margin: 0 }}>Which account?</h1>
+          <p className="auth-tag" style={{ marginBottom: 12 }}>This phone number and PIN open more than one account.</p>
+          <ErrorText>{error}</ErrorText>
+          {choices.map((choice) => (
+            <div key={choice.id} style={{ marginBottom: 10 }}>
+              <button className="btn btn--ghost" onClick={() => submit(choice.id)} disabled={busy}>
+                {choice.name} · {choice.type === 'individual' ? 'Individual record' : 'Partnership'} · created{' '}
+                {new Date(choice.createdAt).toLocaleDateString()}
+              </button>
+            </div>
+          ))}
+          <button
+            className="btn btn--ghost"
+            onClick={() => {
+              setChoices(null);
+              setPin('');
+              setError(null);
+            }}
+            disabled={busy}
+          >
+            Back
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="auth">
+        <BackToTrackmarg />
+        <h1 style={{ fontSize: 26, fontWeight: 800, margin: 0 }}>Sign in</h1>
+        <p className="auth-tag" style={{ marginBottom: 12 }}>Your phone number and PIN.</p>
+        <div className="field">
+          <label className="field-label" htmlFor="signin-phone">Phone number</label>
+          <input
+            id="signin-phone"
+            className="input"
+            inputMode="numeric"
+            autoComplete="tel"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value.replace(/[^0-9]/g, ''))}
+            placeholder="Phone number"
+          />
+        </div>
+
+        <PinDots filled={pin.length} />
+        <ErrorText>{error}</ErrorText>
+        <PinPad value={pin} onChange={setPin} onSubmit={() => submit()} />
+        <div style={{ height: 18 }} />
+        <button className="btn" onClick={() => submit()} disabled={busy || !ready}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </button>
+        <div style={{ height: 10 }} />
+        <button className="btn btn--ghost" onClick={() => reset('choose')} disabled={busy}>
+          Back
+        </button>
+      </div>
+    );
+  }
+
+  // ── PIN steps (sign-up) ──────────────────────────────────────────────────
   if (step === 'pin' || step === 'confirm') {
     const isConfirm = step === 'confirm';
     const value = isConfirm ? confirmPin : pin;
     const setValue = isConfirm ? setConfirmPin : setPin;
-    const title = mode === 'login' ? 'Enter your PIN' : isConfirm ? 'Confirm your PIN' : 'Create a PIN';
+    const title = isConfirm ? 'Confirm your PIN' : 'Choose a PIN';
 
     const advance = () => {
       setError(null);
-      if (mode === 'login') {
-        if (pin.length < 4) return setError('Your PIN is at least 4 digits');
-        return void submit();
-      }
       if (!isConfirm) {
         if (pin.length < 4) return setError('Choose a PIN of 4 to 6 digits');
         return setStep('confirm');
@@ -118,7 +258,7 @@ export function WelcomeScreen() {
         setConfirmPin('');
         return setError('The two PINs do not match');
       }
-      return void submit();
+      return void finishSignUp();
     };
 
     return (
@@ -126,9 +266,9 @@ export function WelcomeScreen() {
         <BackToTrackmarg />
         <h1 style={{ fontSize: 26, fontWeight: 800, margin: 0 }}>{title}</h1>
         <p className="auth-tag" style={{ marginBottom: 0 }}>
-          {mode === 'login'
-            ? 'Enter the PIN for this account.'
-            : '4 to 6 digits. You will use it every time you open Ledger+.'}
+          {isConfirm
+            ? 'Type it once more. You will sign in with your phone number and this PIN.'
+            : '4 to 6 digits. You sign in with your phone number and this PIN - keep it to yourself.'}
         </p>
 
         <PinDots filled={value.length} />
@@ -138,7 +278,7 @@ export function WelcomeScreen() {
 
         <div style={{ height: 18 }} />
         <button className="btn" onClick={advance} disabled={busy || value.length < 4}>
-          {busy ? 'Please wait…' : isConfirm || mode === 'login' ? 'Continue' : 'Next'}
+          {busy ? 'Creating your account…' : isConfirm ? 'Create account' : 'Next'}
         </button>
         <div style={{ height: 10 }} />
         <button
@@ -161,96 +301,73 @@ export function WelcomeScreen() {
     );
   }
 
-  // ── Details step ─────────────────────────────────────────────────────────
-  const heading =
-    mode === 'create' ? 'Start a partnership' : mode === 'join' ? 'Join a partnership' : 'Sign in';
+  // ── Details ──────────────────────────────────────────────────────────────
+  const heading = {
+    create: 'Start a partnership',
+    join: 'Join a partnership',
+    individual: 'Create an individual record',
+  }[mode];
 
   return (
     <div className="auth">
-        <BackToTrackmarg />
+      <BackToTrackmarg />
       <h1 style={{ fontSize: 28, fontWeight: 800, margin: '0 0 4px' }}>{heading}</h1>
       <p className="auth-tag">
         {mode === 'create'
-          ? 'You will get a Trackmarg group code to share with your partner.'
+          ? 'Once you are in, you can send your partner a private invite link.'
           : mode === 'join'
-            ? 'Enter the group code your partner shared with you.'
-            : 'Sign in with your group code and phone number.'}
+            ? 'Open the invite link your partner sent you, or paste it here. Each link works once.'
+            : 'First, your own Ledger+ account — the records you keep are private to it. The people you add need no account of their own.'}
       </p>
 
       <ErrorText>{error}</ErrorText>
 
-      {mode !== 'login' && (
-        <div className="field">
-          <label className="field-label" htmlFor="name">
-            Full name
-          </label>
-          <input
-            id="name"
-            className="input"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            autoComplete="name"
-            placeholder="Sahadev Pol"
-          />
-        </div>
-      )}
+      <div className="field">
+        <label className="field-label" htmlFor="name">Full name</label>
+        <input id="name" className="input" value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" placeholder="Your name" />
+      </div>
 
       {mode === 'create' && (
         <div className="field">
-          <label className="field-label" htmlFor="business">
-            Business name (optional)
-          </label>
-          <input
-            id="business"
-            className="input"
-            value={businessName}
-            onChange={(e) => setBusinessName(e.target.value)}
-            placeholder="S S Hydraulics & Fabrication"
-          />
+          <label className="field-label" htmlFor="business">Business name (optional)</label>
+          <input id="business" className="input" value={businessName} onChange={(e) => setBusinessName(e.target.value)} placeholder="Business name (optional)" />
         </div>
       )}
 
-      {mode !== 'create' && (
+      {mode === 'join' && (
         <div className="field">
-          <label className="field-label" htmlFor="code">
-            Group code
-          </label>
+          <label className="field-label" htmlFor="invite">Invite link</label>
           <input
-            id="code"
+            id="invite"
             className="input"
-            value={groupCode}
-            onChange={(e) => setGroupCode(e.target.value.toUpperCase())}
-            placeholder="TM-4821"
-            autoCapitalize="characters"
+            value={inviteToken}
+            onChange={(e) => setInviteToken(e.target.value.trim())}
+            placeholder="Paste the link your partner sent"
+            autoCapitalize="off"
+            autoComplete="off"
             spellCheck={false}
           />
         </div>
       )}
 
       <div className="field">
-        <label className="field-label" htmlFor="phone">
-          Phone number
-        </label>
+        <label className="field-label" htmlFor="phone">Phone number</label>
         <input
           id="phone"
           className="input"
           value={phone}
-          // inputMode rather than type="number": a numeric keypad without the spinner
-          // controls and scroll-to-change behaviour a number input brings.
           inputMode="numeric"
           onChange={(e) => setPhone(e.target.value.replace(/[^0-9]/g, ''))}
           autoComplete="tel"
-          placeholder="9876543210"
+          placeholder="Phone number"
         />
       </div>
 
-      <button className="btn" onClick={() => setStep('pin')} disabled={!detailsValid()}>
+      <button className="btn" onClick={() => setStep('pin')} disabled={!detailsValid() || busy}>
         Continue
       </button>
       <div style={{ height: 10 }} />
-      <button className="btn btn--ghost" onClick={() => reset('choose')}>
-        Back
-      </button>
+      <button className="btn btn--ghost" onClick={() => reset('choose')}>Back</button>
     </div>
   );
 }

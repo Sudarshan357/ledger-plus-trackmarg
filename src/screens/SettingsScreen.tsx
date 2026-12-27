@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api, ApiError } from '../api/client';
+import { api, ApiError, newIdempotencyKey } from '../api/client';
 import { useApp } from '../state/AppContext';
+import { useSync } from '../state/SyncContext';
 import { useTheme, type ThemeChoice } from '../lib/theme';
 import { BUILD_ID } from '../lib/version';
 import { ConfirmSheet, ErrorText, SectionLabel, Spinner } from '../components/ui';
@@ -26,16 +27,30 @@ import type { ExportBundle } from '../lib/types';
 export function SettingsScreen() {
   const navigate = useNavigate();
   const { me, lock, logout, refresh } = useApp();
+  const { pendingCount, problemCount } = useSync();
   const { choice: theme, resolved, setChoice: setTheme } = useTheme();
   const [busy, setBusy] = useState<'pdf' | 'csv' | 'backup' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [restoring, setRestoring] = useState(false);
-  const [pendingFile, setPendingFile] = useState<{ file: File; entries: number; from: string } | null>(null);
+  const [pendingFile, setPendingFile] = useState<{
+    file: File;
+    entries: number;
+    from: string;
+    idempotencyKey: string;
+  } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   if (!me) return <Spinner />;
+
+  // Everything below that belongs to a partnership - the group code, the partner count, the
+  // shared session, partner management, settlement history, deleted partnership entries, and the
+  // backup/restore of partnership transactions - is hidden for an individual account. Not
+  // renamed: those settings configure something this account does not have.
+  const individual = me.mode === 'individual';
+  // Every account signs back in with its phone number and PIN.
+  const signInNeeds = 'your phone number and PIN';
 
   const runExport = async (kind: 'pdf' | 'csv') => {
     setBusy(kind);
@@ -99,6 +114,8 @@ export function SettingsScreen() {
         file,
         entries: parsed.transactions.length,
         from: parsed.group?.name ?? 'another partnership',
+        // One key per chosen file: retrying this restore replays it rather than re-running it.
+        idempotencyKey: newIdempotencyKey(),
       });
     } catch {
       setError('That file is not a Ledger+ backup.');
@@ -112,7 +129,7 @@ export function SettingsScreen() {
     try {
       const parsed = JSON.parse(await pendingFile.file.text());
       const res = await api<{ imported: number; skipped: number; reassigned: number; rejected: number }>(
-        '/backup/restore', { method: 'POST', body: parsed },
+        '/backup/restore', { method: 'POST', body: parsed, idempotencyKey: pendingFile.idempotencyKey },
       );
       await refresh();
       setPendingFile(null);
@@ -138,22 +155,31 @@ export function SettingsScreen() {
       <div className="card">
         <div style={{ fontSize: 19, fontWeight: 800 }}>{me.user.name}</div>
         <div style={{ color: 'var(--text-muted)' }}>{me.user.phone}</div>
-        <div className="mini-grid">
-          <div className="mini">
-            <div className="mini-label">Group code</div>
-            <div className="mini-value">{me.group.displayCode}</div>
+        {individual ? (
+          // The group behind an individual account exists so that signing in works. It has no
+          // code worth showing, no second member and no shared session, and naming any of them
+          // here would be describing machinery rather than anything the user has.
+          <p style={{ color: 'var(--text-muted)', margin: '10px 0 0', fontSize: 14 }}>
+            Your records are private to this account.
+          </p>
+        ) : (
+          <div className="mini-grid">
+            <div className="mini">
+              <div className="mini-label">Group code</div>
+              <div className="mini-value">{me.group.displayCode}</div>
+            </div>
+            <div className="mini">
+              <div className="mini-label">Partners</div>
+              <div className="mini-value">{me.partners.length} of 2</div>
+            </div>
+            <div className="mini mini--wide">
+              <span className="mini-label">Current session</span>
+              <span style={{ fontWeight: 800 }}>
+                #{String(me.session.seq).padStart(3, '0')}
+              </span>
+            </div>
           </div>
-          <div className="mini">
-            <div className="mini-label">Partners</div>
-            <div className="mini-value">{me.partners.length} of 2</div>
-          </div>
-          <div className="mini mini--wide">
-            <span className="mini-label">Current session</span>
-            <span style={{ fontWeight: 800 }}>
-              #{String(me.session.seq).padStart(3, '0')}
-            </span>
-          </div>
-        </div>
+        )}
       </div>
 
       <SectionLabel>TrackMarg</SectionLabel>
@@ -172,6 +198,8 @@ export function SettingsScreen() {
         />
       </div>
 
+      {!individual && (
+      <>
       <SectionLabel>Account / Partners</SectionLabel>
       <div className="card-list">
         <Row
@@ -190,6 +218,9 @@ export function SettingsScreen() {
           onClick={() => navigate('/settings/deleted')}
         />
       </div>
+
+      </>
+      )}
 
       <SectionLabel>Appearance</SectionLabel>
       <div className="card">
@@ -218,20 +249,34 @@ export function SettingsScreen() {
       <SectionLabel>Export</SectionLabel>
       <ErrorText>{error}</ErrorText>
       <div className="card-list">
-        <Row
-          icon={<FileIcon size={21} />}
-          label="Export as PDF"
-          value={busy === 'pdf' ? 'Preparing…' : undefined}
-          onClick={() => void runExport('pdf')}
-        />
-        <Row
-          icon={<GridIcon size={21} />}
-          label="Export as CSV"
-          value={busy === 'csv' ? 'Preparing…' : undefined}
-          onClick={() => void runExport('csv')}
-        />
+        {individual ? (
+          // Private records are exported per person and per date range, which needs asking
+          // rather than assuming - see IndividualExportScreen.
+          <Row
+            icon={<FileIcon size={21} />}
+            label="Export records"
+            onClick={() => navigate('/settings/export')}
+          />
+        ) : (
+          <>
+            <Row
+              icon={<FileIcon size={21} />}
+              label="Export as PDF"
+              value={busy === 'pdf' ? 'Preparing…' : undefined}
+              onClick={() => void runExport('pdf')}
+            />
+            <Row
+              icon={<GridIcon size={21} />}
+              label="Export as CSV"
+              value={busy === 'csv' ? 'Preparing…' : undefined}
+              onClick={() => void runExport('csv')}
+            />
+          </>
+        )}
       </div>
 
+      {!individual && (
+      <>
       <SectionLabel>Data</SectionLabel>
       {notice && (
         <p style={{ color: 'var(--green)', fontSize: 14, fontWeight: 600, margin: '0 2px 10px' }}>
@@ -245,10 +290,13 @@ export function SettingsScreen() {
           value={busy === 'backup' ? 'Preparing…' : undefined}
           onClick={() => void runBackup()}
         />
+        {/* Paused on the server until restore is rebuilt: as it stood it could double a
+            partnership's books, and turn corrections into new entries (audit H-4/H-5). */}
         <Row
-          icon={<RestoreIcon size={21} style={{ color: 'var(--green)' }} />}
+          icon={<RestoreIcon size={21} style={{ color: 'var(--text-faint)' }} />}
           label="Restore Data"
-          onClick={() => fileInput.current?.click()}
+          value="Paused"
+          onClick={() => setNotice('Restoring from a backup is paused while it is rebuilt. Your backup files stay complete and valid.')}
         />
       </div>
       <input
@@ -264,8 +312,16 @@ export function SettingsScreen() {
         }}
       />
 
+      </>
+      )}
+
       <SectionLabel>Security</SectionLabel>
       <div className="card-list">
+        <Row
+          icon={<KeyIcon size={21} />}
+          label="Signed-in devices"
+          onClick={() => navigate('/settings/security')}
+        />
         <Row
           icon={<KeyIcon size={21} />}
           label="Change PIN"
@@ -281,7 +337,7 @@ export function SettingsScreen() {
 
       <div className="brand-footer">
         <span style={{ display: 'block', color: 'var(--text)', fontWeight: 700 }}>
-          {me.group.name}
+          {individual ? me.user.name : me.group.name}
         </span>
         <strong>Ledger+</strong>
         Powered by Trackmarg
@@ -315,7 +371,11 @@ export function SettingsScreen() {
       {confirmLogout && (
         <ConfirmSheet
           title="Log out of Ledger+?"
-          body="This device will be signed out. You will need your group code, phone number and PIN to sign back in. Nothing in the ledger is deleted."
+          body={
+            pendingCount + problemCount > 0
+              ? `${pendingCount + problemCount} ${pendingCount + problemCount === 1 ? 'entry has' : 'entries have'} not reached the server yet. They stay saved on this device and sync after you sign back in as ${me.user.name} — but nobody else can see them until then. You will need ${signInNeeds} to sign back in.`
+              : `This device will be signed out. You will need ${signInNeeds} to sign back in. Nothing in the ledger is deleted.`
+          }
           confirmLabel="Log out"
           onConfirm={() => void logout()}
           onCancel={() => setConfirmLogout(false)}

@@ -2,12 +2,16 @@
   "name": "ledger-plus",
   "private": true,
   "version": "1.0.0",
-  "description": "Ledger+ — partnership accounting on the Trackmarg Group Code system",
+  "description": "Ledger+ - shared partnership ledgers and private individual records, with exact money and offline-first sync",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",
+    "dev": "tsx scripts/dev-local.ts",
+    "dev:servers": "concurrently -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",
     "dev:web": "vite",
     "dev:api": "tsx watch backend/src/index.ts",
+    "dev:local": "tsx scripts/dev-local.ts",
+    "dev:supabase": "tsx scripts/dev-supabase.ts",
+    "db:local": "tsx scripts/dev-local.ts --db-only",
     "build": "npm run build:info && npm run build:web",
     "build:info": "node scripts/build-info.mjs",
     "build:web": "tsc -b && vite build",
@@ -23,8 +27,12 @@
     "preview": "vite preview",
     "db:generate": "prisma generate",
     "db:migrate": "tsx backend/src/scripts/applyMigrations.ts",
+    "db:verify": "tsx backend/src/scripts/verifyIntegrity.ts",
+    "db:verify-roles": "tsx backend/src/scripts/verifyRuntimeRole.ts",
+    "db:provision-runtime-role": "tsx backend/src/scripts/provisionRuntimeRole.ts",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "node scripts/test-e2e.mjs",
     "lint": "tsc -b --noEmit && tsc -p backend/tsconfig.json --noEmit"
   },
   "dependencies": {
@@ -45,6 +53,9 @@
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.7.0"
   },
+  "overrides": {
+    "shell-quote": "^1.11.0"
+  },
   "devDependencies": {
     "@capacitor/cli": "^8.5.0",
     "@types/cors": "^2.8.19",
@@ -56,6 +67,9 @@
     "@types/supertest": "^6.0.3",
     "@vitejs/plugin-react-swc": "^3.10.2",
     "concurrently": "^9.1.2",
+    "embedded-postgres": "^17.10.0-beta.17",
+    "fake-indexeddb": "^6.2.5",
+    "playwright": "^1.63.0",
     "prisma": "^7.9.1",
     "supertest": "^7.2.2",
     "tsx": "^4.23.1",

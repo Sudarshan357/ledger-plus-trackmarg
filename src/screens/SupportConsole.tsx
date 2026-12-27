@@ -142,28 +142,37 @@ export function SupportConsole() {
 // ── Password gate ───────────────────────────────────────────────────────────
 
 function SupportLogin({ onDone }: { onDone: () => void }) {
+  const [operator, setOperator] = useState('');
   const [password, setPassword] = useState('');
+  const [totp, setTotp] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const ready = operator.trim().length >= 2 && password.length > 0 && /^[0-9]{6}$/.test(totp);
+
   const submit = async () => {
+    if (!ready) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await supportApi<{ token: string }>('/login', { method: 'POST', body: { password } });
+      const res = await supportApi<{ token: string }>('/login', {
+        method: 'POST',
+        body: { operator: operator.trim(), password, totp },
+      });
       setSupportToken(res.token);
       onDone();
     } catch (err) {
-      // A 404 means the console is switched off server-side, which is a different problem
-      // from a wrong password and deserves a different message.
+      // A 404 means the console is switched off server-side (or configured unsafely), which is a
+      // different problem from a wrong credential and deserves a different message.
       setError(
         err instanceof ApiError && err.status === 404
-          ? 'The support console is not enabled on this server. Set LEDGER_SUPPORT_PASSWORD and restart.'
+          ? 'The support console is not enabled on this server. It needs LEDGER_SUPPORT_PASSWORD (16+ characters) and, in production, LEDGER_SUPPORT_TOTP_SECRET.'
           : err instanceof ApiError
             ? err.message
             : 'Could not sign in.',
       );
       setPassword('');
+      setTotp('');
     } finally {
       setBusy(false);
     }
@@ -172,26 +181,35 @@ function SupportLogin({ onDone }: { onDone: () => void }) {
   return (
     <div className="auth">
       <h1 className="auth-logo">Support</h1>
-      <p className="auth-tag">Ledger+ operator console.</p>
+      <p className="auth-tag">Ledger+ operator console. Every access is recorded under your name.</p>
 
       <ErrorText>{error}</ErrorText>
 
       <div className="field">
-        <label className="field-label" htmlFor="pw">
-          Support password
-        </label>
+        <label className="field-label" htmlFor="op">Your name</label>
+        <input id="op" className="input" value={operator} maxLength={40} autoFocus onChange={(e) => setOperator(e.target.value)} />
+      </div>
+
+      <div className="field">
+        <label className="field-label" htmlFor="pw">Support password</label>
+        <input id="pw" className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      </div>
+
+      <div className="field">
+        <label className="field-label" htmlFor="totp">Authenticator code</label>
         <input
-          id="pw"
+          id="totp"
           className="input"
-          type="password"
-          value={password}
-          autoFocus
-          onChange={(e) => setPassword(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && password && void submit()}
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          maxLength={6}
+          value={totp}
+          onChange={(e) => setTotp(e.target.value.replace(/[^0-9]/g, ''))}
+          onKeyDown={(e) => e.key === 'Enter' && void submit()}
         />
       </div>
 
-      <button className="btn" onClick={submit} disabled={busy || !password}>
+      <button className="btn" onClick={submit} disabled={busy || !ready}>
         {busy ? 'Checking…' : 'Sign in'}
       </button>
     </div>
@@ -216,6 +234,7 @@ function PartnershipDetail({
   const [savingGroup, setSavingGroup] = useState(false);
   const [audit, setAudit] = useState<AuditEntry[] | null>(null);
   const [impersonating, setImpersonating] = useState<SupportPartner | null>(null);
+  const [impersonationReason, setImpersonationReason] = useState('');
   const [confirmFreeze, setConfirmFreeze] = useState<boolean | null>(null);
   const [freezing, setFreezing] = useState(false);
 
@@ -244,14 +263,15 @@ function PartnershipDetail({
   };
 
   const openAccount = async () => {
-    if (!impersonating) return;
+    if (!impersonating || impersonationReason.trim().length < 3) return;
     try {
       const res = await supportApi<{ token: string }>('/impersonate', {
         method: 'POST',
-        body: { userId: impersonating.userId },
+        body: { userId: impersonating.userId, reason: impersonationReason.trim() },
       });
-      // Become this partner: store their real session token, skip the lock screen once, and
-      // hard-reload out of the console so the app boots exactly as it would for them.
+      // View as this partner: store the READ-ONLY session token, skip the lock screen once, and
+      // hard-reload out of the console so the app boots exactly as it would for them. The server
+      // refuses every write from this session.
       setToken(res.token);
       grantUnlock();
       window.location.replace('/');
@@ -410,25 +430,38 @@ function PartnershipDetail({
 
       {impersonating && (
         <ConfirmSheet
-          title={`Open ${impersonating.name}'s account?`}
+          title={`View ${impersonating.name}'s account?`}
           body={
             <>
-              You will be signed in as <strong>{impersonating.name}</strong> with full access to
-              this partnership's ledger. This is recorded in their audit trail. Your support
-              session stays signed in on this tab.
+              You will see this partnership's ledger exactly as <strong>{impersonating.name}</strong>{' '}
+              does, <strong>read-only</strong>, for 30 minutes. You cannot record, change, approve or
+              restore anything as them. The visit and your reason are recorded in their audit trail
+              under your name.
+              <input
+                className="input"
+                style={{ marginTop: 12 }}
+                value={impersonationReason}
+                maxLength={500}
+                placeholder="Reason (for example: ticket number)"
+                onChange={(e) => setImpersonationReason(e.target.value)}
+              />
             </>
           }
-          confirmLabel="Open account"
+          confirmLabel="View account"
           tone="primary"
+          busy={impersonationReason.trim().length < 3}
           onConfirm={openAccount}
-          onCancel={() => setImpersonating(null)}
+          onCancel={() => {
+            setImpersonating(null);
+            setImpersonationReason('');
+          }}
         />
       )}
     </>
   );
 }
 
-// ── One partner, with the two credential actions ────────────────────────────
+// ── One partner: change the phone number, or open the account read-only ─────
 
 function PartnerCard({
   partner,
@@ -441,33 +474,26 @@ function PartnerCard({
   onChanged: () => Promise<void>;
   onError: (message: string | null) => void;
 }) {
-  const [editing, setEditing] = useState<'phone' | 'pin' | null>(null);
+  // Support never handles a credential: there is no way here to set or reset a PIN.
+  const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<string | null>(null);
 
-  const start = (mode: 'phone' | 'pin') => {
-    setEditing(mode);
-    setValue(mode === 'phone' ? partner.phone : '');
+  const start = () => {
+    setEditing(true);
+    setValue(partner.phone);
     setDone(null);
     onError(null);
   };
 
   const save = async () => {
-    if (!editing) return;
     setBusy(true);
     onError(null);
     try {
-      await supportApi(`/partners/${partner.userId}/${editing}`, {
-        method: 'PATCH',
-        body: editing === 'phone' ? { phone: value } : { pin: value },
-      });
-      setDone(
-        editing === 'phone'
-          ? 'Phone number updated.'
-          : 'PIN reset. They have been signed out on every device.',
-      );
-      setEditing(null);
+      await supportApi(`/partners/${partner.userId}/phone`, { method: 'PATCH', body: { phone: value } });
+      setDone('Phone number updated.');
+      setEditing(false);
       await onChanged();
     } catch (err) {
       onError(err instanceof ApiError ? err.message : 'Could not save.');
@@ -476,8 +502,7 @@ function PartnerCard({
     }
   };
 
-  const valid =
-    editing === 'phone' ? /^[0-9]{10,15}$/.test(value) : /^[0-9]{4,6}$/.test(value);
+  const valid = /^[0-9]{10,15}$/.test(value);
 
   return (
     <div className="card">
@@ -492,16 +517,16 @@ function PartnerCard({
       </div>
 
       {done && (
-        <p style={{ color: 'var(--green)', fontSize: 14, margin: '10px 0 0', fontWeight: 600 }}>{done}</p>
+        <p style={{ color: 'var(--green)', fontSize: 14, margin: '10px 0 0', fontWeight: 600, overflowWrap: 'anywhere' }}>{done}</p>
       )}
 
       {editing ? (
         <div style={{ marginTop: 12 }}>
-          <label className="field-label" htmlFor={`${partner.userId}-${editing}`}>
-            {editing === 'phone' ? 'New phone number' : 'New PIN (4-6 digits)'}
+          <label className="field-label" htmlFor={`${partner.userId}-phone`}>
+            New phone number
           </label>
           <input
-            id={`${partner.userId}-${editing}`}
+            id={`${partner.userId}-phone`}
             className="input"
             inputMode="numeric"
             autoFocus
@@ -510,7 +535,7 @@ function PartnerCard({
             onKeyDown={(e) => e.key === 'Enter' && valid && void save()}
           />
           <div className="btn-row" style={{ marginTop: 10 }}>
-            <button className="btn btn--ghost btn--sm" onClick={() => setEditing(null)} disabled={busy}>
+            <button className="btn btn--ghost btn--sm" onClick={() => setEditing(false)} disabled={busy}>
               Cancel
             </button>
             <button className="btn btn--sm" onClick={save} disabled={!valid || busy}>
@@ -520,8 +545,7 @@ function PartnerCard({
         </div>
       ) : (
         <div className="support-actions">
-          <button className="pill" onClick={() => start('phone')}>Change phone</button>
-          <button className="pill" onClick={() => start('pin')}>Reset PIN</button>
+          <button className="pill" onClick={start}>Change phone</button>
           <button className="pill pill--active" onClick={onOpen}>Open account</button>
         </div>
       )}

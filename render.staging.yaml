@@ -1,0 +1,36 @@
+# Render blueprint for Ledger+ STAGING - a separate service on a separate database, where every
+# release (and every migration) runs before production. See docs/STAGING.md.
+#
+# To use: Render Dashboard -> New -> Blueprint -> this repo, blueprint path `render.staging.yaml`.
+# Never point it at the production Supabase project: staging must be able to break.
+
+services:
+  - type: web
+    name: ledger-plus-staging
+    runtime: node
+    region: singapore
+    plan: free
+    # Deployed on purpose, release by release - not on every push.
+    autoDeploy: false
+    buildCommand: npm ci --include=dev && npx prisma generate && npm run build:info && npm run build:web && npm run build:backend
+    startCommand: node backend/dist/index.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      # A STAGING Supabase project - never production's - as the RUNTIME role (ledger_app.<ref>,
+      # pooled 6543). Migrations run as the owner from the "Migrate database" GitHub workflow, not
+      # here, so this service holds no owner credential (docs/DATABASE_ROLES.md).
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_REQUIRE_RUNTIME_ROLE
+        value: "1"
+      # Deployed: this service may use the database named above. Anywhere else (a laptop, a script)
+      # the server refuses any database that is not on that machine (backend/src/env.ts).
+      - key: LEDGER_ALLOW_REMOTE_DB
+        value: "1"
+      # Different from production's, so no token from one environment works in the other.
+      - key: SESSION_SECRET
+        generateValue: true

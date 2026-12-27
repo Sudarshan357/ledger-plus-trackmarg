@@ -117,6 +117,18 @@ export const SwapIcon = (p: IconProps) => (
   </Svg>
 );
 
+/// The People tab and an individual record. Deliberately NOT PartnersIcon: two overlapping
+/// figures is the symbol for a partnership - two account holders - and an external person in a
+/// private record is neither a partner nor an account. One figure beside the card you keep
+/// about them says what this actually is.
+export const PersonRecordIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="8.5" cy="8" r="3.2" />
+    <path d="M3 19.5c0-3.1 2.5-5.2 5.5-5.2s5.5 2.1 5.5 5.2" />
+    <rect x="16" y="9" width="5.5" height="7.5" rx="1.2" />
+  </Svg>
+);
+
 export const PartnersIcon = (p: IconProps) => (
   <Svg {...p}>
     <circle cx="9" cy="8.5" r="3" />

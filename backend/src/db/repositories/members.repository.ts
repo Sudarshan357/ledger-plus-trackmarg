@@ -34,7 +34,7 @@ export function findInGroup(
 }
 
 export function create(
-  data: { groupId: string; userId: string; role: 'owner' | 'partner' },
+  data: { groupId: string; userId: string; role: 'owner' | 'partner'; mode?: 'partnership' | 'individual' },
   client: DbClient = prisma,
 ): Promise<LedgerMember> {
   return client.ledgerMember.create({ data });

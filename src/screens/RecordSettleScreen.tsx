@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api, ApiError } from '../api/client';
+import { api, ApiError, newIdempotencyKey } from '../api/client';
 import { useApp } from '../state/AppContext';
 import { ConfirmSheet, Empty, ErrorText, PageHead, SectionLabel, Spinner } from '../components/ui';
 import { formatRupees, formatSignedFull } from '../lib/format';
@@ -15,6 +15,8 @@ export function RecordSettleScreen() {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // One key for this screen's request, so a retry after a lost response does not ask twice.
+  const closeKey = useRef(newIdempotencyKey());
 
   useEffect(() => {
     let cancelled = false;
@@ -33,7 +35,10 @@ export function RecordSettleScreen() {
     try {
       // 202 means it is now waiting on the other partner; 201 means there was nobody to ask
       // (a one-person partnership) and it has already happened.
-      const res = await api<{ applied: boolean }>('/approvals/close-session', { method: 'POST' });
+      const res = await api<{ applied: boolean }>('/approvals/close-session', {
+        method: 'POST',
+        idempotencyKey: closeKey.current,
+      });
       await refresh();
       setConfirming(false);
       if (res.applied) navigate('/settings/settlements', { replace: true });

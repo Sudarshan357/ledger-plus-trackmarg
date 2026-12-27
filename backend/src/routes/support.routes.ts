@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Request } from 'express';
 import { Router } from 'express';
 import { Prisma } from '@prisma/client';
@@ -5,71 +6,139 @@ import { transaction, prisma } from '../db/prisma.js';
 import * as usersRepo from '../db/repositories/users.repository.js';
 import * as sessionsRepo from '../db/repositories/sessions.repository.js';
 import * as auditLogsRepo from '../db/repositories/auditLogs.repository.js';
-import { createSupportToken, matchesSupportPassword, verifySupportToken } from '../services/supportTokens.js';
+import {
+  createSupportToken,
+  isValidOperatorName,
+  matchesSupportPassword,
+  supportConsoleStatus,
+  verifySupportToken,
+  verifyTotp,
+} from '../services/supportTokens.js';
 import { issueSession } from '../services/tokens.js';
-import { hashPin, isValidPin } from '../services/passwords.js';
+import { hashPin } from '../services/passwords.js';
 import { formatGroupCode, initialsOf, normalizeGroupCode } from '../services/codes.js';
 import { computeSettlement, toRupees } from '../services/money.js';
+import { parseReason } from '../services/validation.js';
+import { currentRequestId } from '../services/requestContext.js';
 import { supportLoginLimiter } from '../middleware/rateLimit.js';
 import { HttpError } from '../middleware/errorHandler.js';
 import { broadcast } from '../services/sse.js';
-import { config } from '../env.js';
 
 export const supportRouter = Router();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // THE ONE PLACE IN THIS CODEBASE THAT CROSSES THE TENANT BOUNDARY.
 //
-// Every other query is scoped by groupId on purpose; these are not, because the whole job of
-// a support console is to look across clients. That makes this the most dangerous file here,
-// so it is deliberately hemmed in:
-//
-//   * Off unless LEDGER_SUPPORT_PASSWORD is set. Not "hidden" - every route below returns a
-//     genuine 404, so an unconfigured deployment has no support surface to find at all.
-//   * Its own short-lived token, signed with its own derived key (services/supportTokens.ts).
-//   * Login is rate limited to 5 failures per 15 minutes and compared in constant time.
-//   * Every mutation writes a support.* row to the affected group's audit log. A client can
-//     always see that support touched their books, and what it did.
+//   * Off unless configured safely (password >= 16 chars; TOTP secret in production). Disabled
+//     means a genuine 404 on every route.
+//   * Login needs the password, a TOTP code and an operator name; tokens last one hour, carry the
+//     operator, and die when the password is rotated.
+//   * Every access - including failed logins and cross-tenant READS - is written to the
+//     append-only SupportAccessLog, and every mutation also to the affected group's audit log,
+//     attributed to the named operator.
+//   * Impersonation needs a reason, lasts 30 minutes, and is READ-ONLY: it can show a client's
+//     screens but can never create an entry, approve a request or restore data as that partner.
+// Remaining risks (shared password, no per-operator accounts) are in docs/SECURITY_AUDIT.md.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns 404 rather than 401/403 when the console is switched off: an operator who never
-/// configured it should not be told there is a door here.
+const IMPERSONATION_TTL_MS = 30 * 60 * 1000;
+
 function requireEnabled(): void {
-  if (!config.supportPassword) throw new HttpError(404, 'Route not found');
+  if (!supportConsoleStatus().enabled) throw new HttpError(404, 'Route not found');
 }
 
-function requireSupport(req: Request): void {
+function requireSupport(req: Request): { operator: string } {
   requireEnabled();
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  if (!token || !verifySupportToken(token)) {
-    throw new HttpError(401, 'Support session expired - sign in again');
-  }
+  const verified = token ? verifySupportToken(token) : null;
+  if (!verified) throw new HttpError(401, 'Support session expired - sign in again');
+  return verified;
 }
 
-/// Support actions are recorded against the client's own group, using a reserved actor id so
-/// they can never be mistaken for something a partner did.
+async function logAccess(
+  req: Request,
+  entry: {
+    operator: string;
+    action: string;
+    outcome: 'success' | 'denied' | 'error';
+    targetGroupId?: string | null;
+    targetUserId?: string | null;
+    details?: Prisma.InputJsonValue;
+  },
+  client: Prisma.TransactionClient | typeof prisma = prisma,
+): Promise<void> {
+  await client.supportAccessLog.create({
+    data: {
+      operator: entry.operator,
+      action: entry.action,
+      outcome: entry.outcome,
+      targetGroupId: entry.targetGroupId ?? null,
+      targetUserId: entry.targetUserId ?? null,
+      ip: req.ip ?? null,
+      userAgent: req.get('user-agent')?.slice(0, 300) ?? null,
+      requestId: currentRequestId(),
+      details: entry.details,
+    },
+  });
+}
+
+/// Support actions are recorded against the client's own group with actorType 'support', so they
+/// can never be mistaken for something a partner did.
 async function logSupport(
   groupId: string,
+  operator: string,
   action: string,
   entityId: string | null,
-  details: Prisma.InputJsonValue,
+  details: Record<string, unknown>,
   client: Prisma.TransactionClient | typeof prisma = prisma,
 ): Promise<void> {
   await auditLogsRepo.create(
-    { groupId, userId: 'support', userName: 'Support console', action, entityId, details },
+    {
+      groupId,
+      userId: 'support',
+      userName: `Support: ${operator}`,
+      actorType: 'support',
+      action,
+      entityId,
+      details: { ...details, operator } as Prisma.InputJsonValue,
+    },
     client,
   );
 }
 
+async function requireLedgerGroup(groupId: string) {
+  const group = await prisma.group.findUnique({ where: { id: groupId } });
+  if (!group || (await prisma.ledgerMember.count({ where: { groupId: group.id } })) === 0) {
+    throw new HttpError(404, 'No partnership with that id');
+  }
+  return group;
+}
+
 // ── LOGIN ───────────────────────────────────────────────────────────────────
-supportRouter.post('/login', supportLoginLimiter, (req, res, next) => {
+supportRouter.post('/login', supportLoginLimiter, async (req, res, next) => {
   try {
     requireEnabled();
-    if (!matchesSupportPassword(String(req.body?.password || ''))) {
-      throw new HttpError(401, 'Incorrect password');
+    const body = req.body ?? {};
+    const operator = isValidOperatorName(body.operator) ? body.operator : null;
+    const passwordOk = matchesSupportPassword(typeof body.password === 'string' ? body.password : '');
+    // The code is only checked - and so only consumed - once the other factors are right.
+    // Otherwise someone guessing passwords could burn the operator's valid codes.
+    const totpOk = Boolean(operator) && passwordOk && verifyTotp(body.totp);
+
+    if (!operator || !passwordOk || !totpOk) {
+      await logAccess(req, {
+        operator: operator ?? 'unknown',
+        action: 'login',
+        outcome: 'denied',
+        details: { passwordOk, totpOk, operatorValid: Boolean(operator) },
+      });
+      // One message for every failure, so the response does not say which factor was wrong.
+      throw new HttpError(401, 'Incorrect operator, password or code', 'SUPPORT_LOGIN_FAILED');
     }
-    res.json({ token: createSupportToken() });
+
+    await logAccess(req, { operator, action: 'login', outcome: 'success' });
+    res.json({ token: createSupportToken(operator), operator, expiresInSeconds: 3600 });
   } catch (err) {
     next(err);
   }
@@ -78,10 +147,8 @@ supportRouter.post('/login', supportLoginLimiter, (req, res, next) => {
 // ── LIST EVERY PARTNERSHIP ──────────────────────────────────────────────────
 supportRouter.get('/partnerships', async (req, res, next) => {
   try {
-    requireSupport(req);
+    const { operator } = requireSupport(req);
 
-    // Only groups that are actually Ledger+ partnerships. The database is shared with the
-    // Trackmarg transport app, and its groups are none of this console's business.
     const members = await prisma.ledgerMember.findMany({
       include: { user: true, group: true },
       orderBy: { joinedAt: 'asc' },
@@ -101,11 +168,8 @@ supportRouter.get('/partnerships', async (req, res, next) => {
           prisma.ledgerTransaction.count({ where: { groupId, deletedAt: null } }),
           prisma.ledgerSettlement.count({ where: { groupId } }),
         ]);
-
         const rows = session
-          ? await prisma.ledgerTransaction.findMany({
-              where: { groupId, sessionId: session.id, deletedAt: null },
-            })
+          ? await prisma.ledgerTransaction.findMany({ where: { groupId, sessionId: session.id, deletedAt: null } })
           : [];
         const computation = computeSettlement(
           groupMembers.map((m) => ({ userId: m.userId, name: m.user.name })),
@@ -138,36 +202,50 @@ supportRouter.get('/partnerships', async (req, res, next) => {
     );
 
     partnerships.sort((a, b) => a.name.localeCompare(b.name));
+    await logAccess(req, { operator, action: 'partnerships.list', outcome: 'success', details: { count: partnerships.length } });
     res.json({ partnerships });
   } catch (err) {
     next(err);
   }
 });
 
-// ── OPEN A CLIENT'S ACCOUNT ─────────────────────────────────────────────────
+// ── OPEN A CLIENT'S ACCOUNT (READ-ONLY) ─────────────────────────────────────
 supportRouter.post('/impersonate', async (req, res, next) => {
   try {
-    requireSupport(req);
-    const userId = String(req.body?.userId || '');
+    const { operator } = requireSupport(req);
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+    const reason = parseReason(req.body?.reason);
 
     const member = await prisma.ledgerMember.findUnique({ where: { userId }, include: { user: true, group: true } });
     if (!member) throw new HttpError(404, 'No Ledger+ partner with that id');
     if (!member.user.active) throw new HttpError(409, 'That account is deactivated');
 
-    // A REAL session token, identical to one from a normal login. Nothing downstream needs to
-    // special-case support being "in" as this partner - which is the point, because a support
-    // path that behaved differently from the real app would not reproduce the client's bug.
-    const token = await issueSession({ id: member.userId, groupId: member.groupId }, prisma, {
-      userAgent: req.headers['user-agent'],
-      ip: req.ip,
-    });
-    await logSupport(member.groupId, 'support.impersonate', member.userId, {
-      partnerName: member.user.name,
-      groupCode: member.group.code,
+    const token = await transaction(async (tx) => {
+      const issued = await issueSession(
+        { id: member.userId, groupId: member.groupId },
+        tx,
+        { userAgent: req.headers['user-agent'], ip: req.ip, authMethod: 'impersonation' },
+        IMPERSONATION_TTL_MS,
+      );
+      await tx.ledgerImpersonation.create({ data: { sessionId: issued.sessionId, operator, readOnly: true } });
+      await logSupport(member.groupId, operator, 'support.impersonate', member.userId, {
+        partnerName: member.user.name,
+        groupCode: member.group.code,
+        reason,
+        readOnly: true,
+        expiresAt: new Date(Date.now() + IMPERSONATION_TTL_MS).toISOString(),
+      }, tx);
+      await logAccess(req, {
+        operator, action: 'impersonate', outcome: 'success',
+        targetGroupId: member.groupId, targetUserId: member.userId, details: { reason },
+      }, tx);
+      return issued.token;
     });
 
     res.json({
       token,
+      readOnly: true,
+      expiresInSeconds: IMPERSONATION_TTL_MS / 1000,
       partnerName: member.user.name,
       groupCode: formatGroupCode(member.group.code),
     });
@@ -179,7 +257,7 @@ supportRouter.post('/impersonate', async (req, res, next) => {
 // ── CHANGE A PARTNER'S PHONE ────────────────────────────────────────────────
 supportRouter.patch('/partners/:userId/phone', async (req, res, next) => {
   try {
-    requireSupport(req);
+    const { operator } = requireSupport(req);
     const phone = String(req.body?.phone || '').replace(/[^0-9]/g, '');
     if (!/^[0-9]{10,15}$/.test(phone)) throw new HttpError(400, 'Enter a valid phone number');
 
@@ -191,12 +269,12 @@ supportRouter.patch('/partners/:userId/phone', async (req, res, next) => {
     try {
       await transaction(async (tx) => {
         await usersRepo.updateProfile(member.userId, { phone }, tx);
-        await logSupport(member.groupId, 'support.phone_changed', member.userId, {
-          partnerName: member.user.name, previous, updated: phone,
+        await logSupport(member.groupId, operator, 'support.phone_changed', member.userId, {
+          partnerName: member.user.name, before: previous, after: phone,
         }, tx);
+        await logAccess(req, { operator, action: 'partner.phone', outcome: 'success', targetGroupId: member.groupId, targetUserId: member.userId }, tx);
       });
     } catch (err) {
-      // (groupId, phone) is unique - the other partner may already hold this number.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         throw new HttpError(409, 'The other partner already uses that number');
       }
@@ -209,42 +287,25 @@ supportRouter.patch('/partners/:userId/phone', async (req, res, next) => {
   }
 });
 
-// ── RESET A PARTNER'S PIN ───────────────────────────────────────────────────
-supportRouter.patch('/partners/:userId/pin', async (req, res, next) => {
-  try {
-    requireSupport(req);
-    const pin = String(req.body?.pin || '');
-    if (!isValidPin(pin)) throw new HttpError(400, 'PIN must be 4 to 6 digits');
-
-    const member = await prisma.ledgerMember.findUnique({ where: { userId: req.params.userId }, include: { user: true } });
-    if (!member) throw new HttpError(404, 'No Ledger+ partner with that id');
-
-    await transaction(async (tx) => {
-      await usersRepo.updatePasswordHash(member.userId, hashPin(pin), tx);
-      // Every device holding the old PIN's session is signed out. Leaving them live would
-      // mean the reset had not really taken effect anywhere it mattered.
-      await sessionsRepo.revokeAllForUser(member.userId, {}, tx);
-      // The new PIN itself is never logged - only that it was reset, and by whom.
-      await logSupport(member.groupId, 'support.pin_reset', member.userId, {
-        partnerName: member.user.name,
-      }, tx);
-    });
-
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
-
+// ── HELP SOMEONE BACK INTO THEIR ACCOUNT ────────────────────────────────────
+// Support never handles a credential: it does not set PINs (an operator who can set a PIN can sign in
+// as the partner - audit H-6/H-7), and the passkey-era enrollment link went with passkeys. A partner
+// who forgets their PIN cannot be let back in by support until a verified recovery exists.
+for (const path of ['/partners/:userId/pin', '/partners/:userId/enrollment-link']) {
+  supportRouter.all(path, (req, _res, next) => {
+    try {
+      requireSupport(req);
+      throw new HttpError(410, 'Support cannot set or reset a partner\'s sign-in.', 'SUPPORT_CREDENTIALS_RETIRED');
+    } catch (err) {
+      next(err);
+    }
+  });
+}
 // ── CHANGE A GROUP CODE OR BUSINESS NAME ────────────────────────────────────
 supportRouter.patch('/partnerships/:groupId', async (req, res, next) => {
   try {
-    requireSupport(req);
-    const group = await prisma.group.findUnique({ where: { id: req.params.groupId } });
-    if (!group) throw new HttpError(404, 'No partnership with that id');
-
-    const isLedger = (await prisma.ledgerMember.count({ where: { groupId: group.id } })) > 0;
-    if (!isLedger) throw new HttpError(404, 'No partnership with that id');
+    const { operator } = requireSupport(req);
+    const group = await requireLedgerGroup(req.params.groupId);
 
     const body = req.body ?? {};
     const data: { code?: string; name?: string } = {};
@@ -255,8 +316,8 @@ supportRouter.patch('/partnerships/:groupId', async (req, res, next) => {
       if (code.length < 4 || code.length > 12) throw new HttpError(400, 'A group code is 4 to 12 letters or digits');
       if (code !== group.code) {
         data.code = code;
-        details.previousCode = group.code;
-        details.updatedCode = code;
+        details.before = { ...(details.before as object), code: group.code };
+        details.after = { ...(details.after as object), code };
       }
     }
 
@@ -265,8 +326,8 @@ supportRouter.patch('/partnerships/:groupId', async (req, res, next) => {
       if (!name || name.length > 80) throw new HttpError(400, 'Enter a business name of up to 80 characters');
       if (name !== group.name) {
         data.name = name;
-        details.previousName = group.name;
-        details.updatedName = name;
+        details.before = { ...(details.before as object), name: group.name };
+        details.after = { ...(details.after as object), name };
       }
     }
 
@@ -275,7 +336,8 @@ supportRouter.patch('/partnerships/:groupId', async (req, res, next) => {
     try {
       await transaction(async (tx) => {
         await tx.group.update({ where: { id: group.id }, data });
-        await logSupport(group.id, 'support.partnership_updated', group.id, details as Prisma.InputJsonValue, tx);
+        await logSupport(group.id, operator, 'support.partnership_updated', group.id, details, tx);
+        await logAccess(req, { operator, action: 'partnership.update', outcome: 'success', targetGroupId: group.id }, tx);
       });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
@@ -284,10 +346,7 @@ supportRouter.patch('/partnerships/:groupId', async (req, res, next) => {
       throw err;
     }
 
-    // Both partners' screens show the group code; push so it updates without a re-login.
-    broadcast(group.code, 'session-changed', { reason: 'support-update' });
-    if (data.code) broadcast(data.code, 'session-changed', { reason: 'support-update' });
-
+    broadcast(group.id, 'session-changed', { reason: 'support-update' });
     res.json({
       ok: true,
       code: data.code ?? group.code,
@@ -300,36 +359,25 @@ supportRouter.patch('/partnerships/:groupId', async (req, res, next) => {
 });
 
 // ── FREEZE / UNFREEZE ───────────────────────────────────────────────────────
-// Locks a client out of everything except unlocking and signing out. Not a soft warning: with
-// `frozen` set, blockIfFrozen() refuses every ledger route with a 423, so it holds against the
-// API directly and not merely in the app's UI.
 supportRouter.patch('/partnerships/:groupId/frozen', async (req, res, next) => {
   try {
-    requireSupport(req);
+    const { operator } = requireSupport(req);
     const frozen = req.body?.frozen === true;
-
-    const group = await prisma.group.findUnique({ where: { id: req.params.groupId } });
-    if (!group) throw new HttpError(404, 'No partnership with that id');
-    if ((await prisma.ledgerMember.count({ where: { groupId: group.id } })) === 0) {
-      // The database is shared with the Trackmarg transport app; its groups are not this
-      // console's to freeze.
-      throw new HttpError(404, 'No partnership with that id');
-    }
-    if (group.frozen === frozen) {
-      throw new HttpError(409, frozen ? 'Already frozen' : 'Not currently frozen');
-    }
+    const group = await requireLedgerGroup(req.params.groupId);
+    if (group.frozen === frozen) throw new HttpError(409, frozen ? 'Already frozen' : 'Not currently frozen');
 
     await transaction(async (tx) => {
       await tx.group.update({ where: { id: group.id }, data: { frozen } });
-      await logSupport(group.id, frozen ? 'support.frozen' : 'support.unfrozen', group.id, {
+      await logSupport(group.id, operator, frozen ? 'support.frozen' : 'support.unfrozen', group.id, {
         groupCode: group.code,
         name: group.name,
+        before: { frozen: group.frozen },
+        after: { frozen },
       }, tx);
+      await logAccess(req, { operator, action: frozen ? 'partnership.freeze' : 'partnership.unfreeze', outcome: 'success', targetGroupId: group.id }, tx);
     });
 
-    // Pushed down the SSE channel, which deliberately stays open while frozen - so every
-    // device the client has open locks (or is released) at once, without a reload.
-    broadcast(group.code, frozen ? 'account-frozen' : 'account-unfrozen', {});
+    broadcast(group.id, frozen ? 'account-frozen' : 'account-unfrozen', {});
     res.json({ ok: true, frozen });
   } catch (err) {
     next(err);
@@ -339,14 +387,21 @@ supportRouter.patch('/partnerships/:groupId/frozen', async (req, res, next) => {
 // ── AUDIT TRAIL FOR ONE PARTNERSHIP ─────────────────────────────────────────
 supportRouter.get('/partnerships/:groupId/audit', async (req, res, next) => {
   try {
-    requireSupport(req);
+    const { operator } = requireSupport(req);
+    await requireLedgerGroup(req.params.groupId);
     const rows = await auditLogsRepo.listByGroup(req.params.groupId, 60);
+    await logAccess(req, { operator, action: 'partnership.audit_read', outcome: 'success', targetGroupId: req.params.groupId });
     res.json({
       entries: rows.map((row) => ({
         id: row.id,
         action: row.action,
         userName: row.userName,
-        details: row.details,
+        actorType: row.actorType,
+        // Individual records are about people who never agreed to anything with Ledger+. Support
+        // sees that something happened to a private record, never what - including in rows
+        // written before such details stopped being recorded at all.
+        details: row.action.startsWith('individual.') ? { private: true } : row.details,
+        requestId: row.requestId,
         createdAt: row.createdAt.toISOString(),
       })),
     });

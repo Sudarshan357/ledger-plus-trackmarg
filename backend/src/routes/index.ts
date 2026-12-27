@@ -10,20 +10,25 @@ import { approvalsRouter } from './approvals.routes.js';
 import { reportsRouter } from './reports.routes.js';
 import { exportRouter } from './export.routes.js';
 import { backupRouter } from './backup.routes.js';
-import { eventsRouter } from './events.routes.js';
-import { blockIfFrozen, requireAuth } from '../middleware/auth.js';
+import { individualRouter } from './individual.routes.js';
+import { invitesRouter } from './invites.routes.js';
+import { eventsStream, issueEventsTicket } from './events.routes.js';
+import {
+  auditImpersonation,
+  blockIfFrozen,
+  blockReadOnlyWrites,
+  requireAuth,
+  requirePartnership,
+  requireRecentAuth,
+} from '../middleware/auth.js';
 import { notFound } from '../middleware/errorHandler.js';
 import { config } from '../env.js';
 import { getAppVersion } from '../services/appVersion.js';
 
 export const apiRouter = Router();
 
-// Nothing under /api may ever be cached.
-//
-// This matters the moment the app is served through a CDN (Cloudflare Tunnel, in this
-// project). Cloudflare caches by extension and heuristics, and a cached /api/bootstrap would
-// show a partner yesterday's balances with no way to tell it was stale - the worst possible
-// failure for a ledger. The static frontend is still cached normally; only the API opts out.
+// Nothing under /api may ever be cached. Behind a CDN a cached /api/bootstrap would show a
+// partner yesterday's balances with no way to tell it was stale.
 apiRouter.use((_req, res, next) => {
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.set('Pragma', 'no-cache');
@@ -31,36 +36,21 @@ apiRouter.use((_req, res, next) => {
   next();
 });
 
-/// Liveness. Deliberately touches NOTHING - no database, no GitHub, no disk.
-///
-/// Two jobs, and both depend on it staying trivial. Render polls it as the service's health
-/// check, so anything slow or flaky here would have Render restarting a healthy process in the
-/// middle of someone's write. And an uptime monitor polls it every few minutes to keep a free
-/// instance from spinning down, which must not mean a database query every few minutes forever.
-///
-/// It is therefore NOT a dependency check: this answering 200 means "the process is up", not
-/// "everything works". A monitor on a route that does touch the database is a separate,
-/// deliberate thing to add - see README.
+/// Liveness. Deliberately touches NOTHING - no database, no GitHub, no disk - because Render polls
+/// it as the health check and an uptime monitor polls it to keep a free instance awake.
 apiRouter.get('/health', (_req, res) => {
   res.json({
     ok: true,
     status: 'ok',
     app: 'ledger-plus',
     timestamp: new Date().toISOString(),
-    // Seconds since this process started. The useful number when a keep-alive ping is meant to
-    // stop the host sleeping: if it keeps resetting to near zero, the pings are not landing and
-    // the instance is still being spun down between them.
     uptime: Math.round(process.uptime()),
     build: config.build.buildId,
   });
 });
 
-// Deliberately public and above requireAuth: a client needs to be able to discover that it is
-// out of date while signed out, locked, or frozen - those are exactly the states someone might
-// be stuck in BECAUSE they are running an old build.
+// Public: a client must be able to discover it is out of date while signed out, locked or frozen.
 apiRouter.get('/version', async (_req, res) => {
-  // `release` is additive: an older client ignores the field and keeps comparing build times
-  // exactly as before, which is the compatibility rule this project runs on.
   const release = await getAppVersion();
   res.json({
     buildId: config.build.buildId,
@@ -71,40 +61,56 @@ apiRouter.get('/version', async (_req, res) => {
   });
 });
 
-// The manifest on its own, in the exact shape the reference Android client expects. Kept
-// separate from /version so the native build can use that code unchanged when it lands.
 apiRouter.get('/app-version', async (_req, res) => {
   const release = await getAppVersion();
   if (!release) return res.status(503).json({ error: 'not_configured' });
   res.json(release);
 });
 
-// Register and login are the only routes reachable without a session.
+// Register and login are the only partner routes reachable without a session.
 apiRouter.use('/auth', authRouter);
 
-// Cross-tenant and password-gated. Mounted BEFORE requireAuth() because it verifies its own
-// separate support token instead - and 404s entirely unless LEDGER_SUPPORT_PASSWORD is set.
+// Cross-tenant and separately authenticated (password + TOTP). 404s entirely unless configured.
 apiRouter.use('/support', supportRouter);
 
-// Everything below this line requires a valid Ledger+ token AND membership of a partnership.
-// Mounting the gate once, here, is what makes it impossible to add a route that forgets it.
+// The event stream authenticates with a short-lived single-use ticket, never the session token.
+apiRouter.get('/events', eventsStream);
+
+// Everything below requires a valid Ledger+ token AND a Ledger+ membership. Mounting the gate
+// once, here, is what makes it impossible to add a route that forgets it.
 apiRouter.use(requireAuth());
 
-// Reachable even while the partnership is frozen. /events is how a frozen client hears that
-// it has been released; /account is how the device unlocks and signs out. Everything below
-// blockIfFrozen() is refused with a 423 until support lifts it.
-apiRouter.use('/events', eventsRouter);
+// Every impersonated request is logged, and private records are refused to it.
+apiRouter.use(auditImpersonation());
+
+// A support-impersonation session can look but not write, everywhere below.
+apiRouter.use(blockReadOnlyWrites());
+
+// Reachable even while the partnership is frozen: the ticket is how a frozen client hears it has
+// been released; /account is how the device unlocks and signs out.
+apiRouter.post('/events/ticket', issueEventsTicket);
 apiRouter.use('/account', accountRouter);
 apiRouter.use(blockIfFrozen());
 
-// One-request refresh used by the app itself; the granular routes below still work.
+// Both products.
 apiRouter.use('/bootstrap', bootstrapRouter);
-apiRouter.use('/transactions', transactionsRouter);
-apiRouter.use('/deleted', deletedRouter);
-apiRouter.use('/settlement', settlementRouter);
-apiRouter.use('/approvals', approvalsRouter);
-apiRouter.use('/reports', reportsRouter);
-apiRouter.use('/export', exportRouter);
-apiRouter.use('/backup', backupRouter);
+// Private records about external people, scoped to the authenticated user (not the group). Their
+// bulk export needs the same recent PIN check as the partnership's.
+apiRouter.use('/individual/export', requireRecentAuth(30 * 60 * 1000));
+apiRouter.use('/individual', individualRouter);
+
+// The partnership product. Enforced here, on the server, by the workspace type - an individual
+// account gets a 403 from every one of these however it asks.
+const partnershipOnly = requirePartnership();
+apiRouter.use('/transactions', partnershipOnly, transactionsRouter);
+apiRouter.use('/deleted', partnershipOnly, deletedRouter);
+apiRouter.use('/settlement', partnershipOnly, settlementRouter);
+apiRouter.use('/approvals', partnershipOnly, approvalsRouter);
+apiRouter.use('/reports', partnershipOnly, reportsRouter);
+// The books in bulk: the PIN entered within the last half hour (signing in or unlocking counts).
+const recentlyConfirmed = requireRecentAuth(30 * 60 * 1000);
+apiRouter.use('/export', partnershipOnly, recentlyConfirmed, exportRouter);
+apiRouter.use('/backup', partnershipOnly, recentlyConfirmed, backupRouter);
+apiRouter.use('/invites', partnershipOnly, invitesRouter);
 
 apiRouter.use(notFound);

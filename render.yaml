@@ -27,11 +27,17 @@ services:
     # stays up - it is the single biggest difference to how the app feels.
     plan: free
 
+    # No deploy on push. Every push used to go straight to production - including its migrations,
+    # which used to run in the build step below. Releases now go to the staging service first
+    # (render.staging.yaml, docs/STAGING.md) and reach production only by a deliberate manual deploy
+    # (or a deploy hook called by CI after it passes).
+    autoDeploy: false
+
     # --include=dev is load-bearing. NODE_ENV=production is set below for the RUNTIME, but env
     # vars apply to the build too, and under it `npm ci` omits devDependencies - which is where
     # every tool this build needs lives: typescript, vite, tsx and the prisma CLI. Without the
     # flag the install succeeds and the very next command fails with "prisma: not found".
-    buildCommand: npm ci --include=dev && npx prisma generate && npm run build:info && npm run build:web && npm run build:backend && npm run db:migrate
+    buildCommand: npm ci --include=dev && npx prisma generate && npm run build:info && npm run build:web && npm run build:backend
     startCommand: node backend/dist/index.js
 
     # Cheap, unauthenticated, and touches no database - so a slow query can never make Render
@@ -53,13 +59,28 @@ services:
       # and it gets it from VITE_NATIVE_API_URL at APK build time instead.
 
       # sync: false means "prompt me, do not keep it in the repo". Four values to paste in:
-      - key: DATABASE_URL # Supabase pooled connection, port 6543
+      # The RUNTIME role's pooled connection (ledger_app.<project-ref>, port 6543) - never the owner's.
+      # Migrations do not run here any more: they run as the owner from the "Migrate database"
+      # GitHub workflow, before a deploy (docs/DATABASE_ROLES.md). There is deliberately no
+      # DIRECT_URL on this service; delete it from the dashboard if an older setup left one.
+      - key: DATABASE_URL
         sync: false
-      - key: DIRECT_URL # Supabase direct connection, port 5432 - migrations need this
-        sync: false
+      # Refuse to start if the connection has more power than the runtime role.
+      - key: DATABASE_REQUIRE_RUNTIME_ROLE
+        value: "1"
+      # Deployed: this service may use the database named above. Anywhere else (a laptop, a script)
+      # the server refuses any database that is not on that machine (backend/src/env.ts).
+      - key: LEDGER_ALLOW_REMOTE_DB
+        value: "1"
       - key: SESSION_SECRET # must match what is already live, or every session is invalidated
         sync: false
-      - key: LEDGER_SUPPORT_PASSWORD # leave unset to disable the support console entirely
+      - key: LEDGER_SUPPORT_PASSWORD # leave unset to disable the support console entirely; 16+ chars
+        sync: false
+      - key: LEDGER_SUPPORT_TOTP_SECRET # REQUIRED in production for the console to be enabled at all
+        sync: false
+      - key: CORS_ORIGINS # optional extra cross-origin callers; the Android WebView origins are built in
+        sync: false
+      - key: MIN_CLIENT_BUILD_TIME # set when deploying a release older clients cannot talk to
         sync: false
 
       - key: GITHUB_RELEASE_REPO

@@ -2,12 +2,14 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    // The acceptance suite talks to the real Supabase database and shares one throwaway
-    // partnership across its steps, so the steps must run in order and in one process.
+    // Backend suites run against a real PostgreSQL started by the global setup (embedded, or the
+    // database named by TEST_DATABASE_URL). Suites share that one database, so files run one at a
+    // time; the concurrency tests create their own parallelism inside a file, deliberately.
     include: ['backend/src/**/*.test.ts', 'src/**/*.test.ts'],
+    globalSetup: ['backend/src/test/globalSetup.ts'],
     fileParallelism: false,
     sequence: { concurrent: false },
-    testTimeout: 60_000,
-    hookTimeout: 60_000,
+    testTimeout: 120_000,
+    hookTimeout: 180_000,
   },
 });

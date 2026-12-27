@@ -8,12 +8,24 @@ export function normalizeGroupCode(value: unknown): string {
   return String(value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-/// Ledger+ group codes are "TM" + 4 digits, e.g. TM4821 (displayed TM-4821). The TM prefix is
-/// the Trackmarg marker; the caller retries on collision against the unique index.
+/// Partnership group codes are "TM" + 6 digits, e.g. TM482193 (displayed TM-482193). A code only
+/// IDENTIFIES a partnership at sign-in - joining needs an invite (services/invites.ts) - so it does
+/// not have to be secret, but six digits keep collisions rare as the number of partnerships grows.
+/// Existing 4-digit codes keep working. The caller retries on collision against the unique index.
 export function generateGroupCode(): string {
-  // randomInt is the uniform, non-modulo-biased generator - a 4-digit code has a small enough
-  // space (10k) that a biased one would collide noticeably faster.
-  return `TM${String(crypto.randomInt(0, 10000)).padStart(4, '0')}`;
+  return `TM${String(crypto.randomInt(0, 1_000_000)).padStart(6, '0')}`;
+}
+
+const INTERNAL_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/// The code behind an INDIVIDUAL account. Every account needs a group, and every group a unique
+/// code, but an individual account's code is never shown, typed or accepted for anything: it is
+/// random (50 bits) and in a namespace of its own ("IN"), so it cannot be guessed or confused
+/// with a partnership's.
+export function generateInternalGroupCode(): string {
+  let code = 'IN';
+  for (let i = 0; i < 10; i++) code += INTERNAL_ALPHABET[crypto.randomInt(0, INTERNAL_ALPHABET.length)];
+  return code;
 }
 
 /// Renders a stored code for display: TM4821 -> TM-4821. Anything that does not match the

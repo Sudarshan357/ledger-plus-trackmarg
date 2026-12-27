@@ -42,9 +42,20 @@ secret was shared, and is now simply good hygiene.
 
 ```bash
 npm install
-npm run db:migrate     # applies prisma/migrations/*.sql to the `ledger` schema
-npm run dev            # API on :4000 + Vite on :5174 (proxying /api)
+npm run dev            # local database + API on :4000 + Vite on :5174 (proxying /api)
 ```
+
+Local work uses a **local database only**: an embedded PostgreSQL in `backend/data/local-db`, listening on
+127.0.0.1, created on first run with every migration applied (and migrated again on every start). Its user
+name and password are generated once and kept in `backend/data/local-db.credentials.json`; `npm run dev` and
+`npm run db:local` print them. The database in `.env` is never used locally - the server refuses any
+database that is not on this machine unless it is the deployed Render service or a deliberate release step
+(`LEDGER_ALLOW_REMOTE_DB=1`, see `docs/DATABASE_ROLES.md`). Delete `backend/data/local-db*` to start empty.
+
+**Signing in.** Everywhere - locally and deployed - an account is created with a name, phone number and a
+4-6 digit PIN, and signs in with its phone number and that PIN. Passkeys were removed on 2026-10-17
+(migration `0016`); see `docs/AUTH_DESIGN.md`, including what a PIN sign-in costs and that a forgotten PIN
+has no recovery yet.
 
 For a production-style run, where Express serves the built frontend itself:
 
@@ -54,7 +65,9 @@ npm start              # build frontend + backend, then serve everything on :400
 
 | Script | What it does |
 | --- | --- |
-| `npm run dev` | API (tsx watch) and Vite together |
+| `npm run dev` | Local database, then API (tsx watch) and Vite against it |
+| `npm run db:local` | The local database alone (to look inside with pgAdmin or psql) |
+| `npm run dev:servers` | API and Vite without starting the local database (it must already be running) |
 | `npm run dev:api` / `dev:web` | Either half on its own |
 | `npm run build` | Typecheck + build the frontend to `dist/` |
 | `npm run deploy` | Pull, migrate, rebuild; `-- --restart` also restarts the server |
@@ -63,8 +76,18 @@ npm start              # build frontend + backend, then serve everything on :400
 | `npm run start:public` | Build, serve, and open a Cloudflare Tunnel (see below) |
 | `npm run tunnel` | Tunnel only, against an already-running server |
 | `npm run db:migrate` | Apply pending SQL migrations via `DIRECT_URL` |
-| `npm test` | The two-user acceptance suite (hits the real database) |
+| `npm run db:verify` | Recompute every settlement from its entries and report any that do not reconcile |
+| `npm test` | All suites against a throwaway real PostgreSQL (started automatically, or `TEST_DATABASE_URL`) |
 | `npm run lint` | Typecheck both halves |
+
+The financial-integrity design - closed-session immutability, the create/close concurrency proof,
+idempotency, exact money, version-bound approvals, the API contract and the remaining risks - is in
+[docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md).
+
+Individual records (private ledgers for people without a Ledger+ account), the who-pays-whom
+model, and offline saving and sync - including what each platform can and cannot do in the
+background - are in [docs/OFFLINE_SYNC.md](docs/OFFLINE_SYNC.md). `npm run test:e2e` builds the
+web app and runs the real-Chromium offline/reconnect suite.
 
 `.env` carries `DATABASE_URL` (pooled, :6543), `DIRECT_URL` (direct, :5432, for DDL) and
 `SESSION_SECRET` — all belonging to this app's own Supabase project.
@@ -290,6 +313,24 @@ is attributed, who entered it cannot be forged. Editing or deleting requires tha
 owner **or** the creator: creator-only would let one partner pile entries onto the other's
 side of the books with no way to push back.
 
+**Settled sessions are immutable.** Once a session is closed, its entries cannot be edited,
+deleted or destroyed - the route answers 423, and a database trigger refuses the write even if
+some future code path forgot to check. A mistake in a settled entry is fixed with a
+**correction** (`POST /api/transactions/:id/corrections`, with a reason): once the other partner
+approves, a reversal of the entry and optionally the corrected entry are recorded in the *current*
+session. The original row and its settlement stay exactly as agreed; the next settlement carries
+the difference.
+
+**Changes need the other partner when they can hurt them.** Closing a session, confirming or
+withdrawing a payment, amending a settled session, correcting a settled entry, and editing or
+deleting an entry more than 10 minutes old are all requests. Each request records the exact state
+it was made against, and approving it applies only if that state is unchanged - otherwise it is
+marked superseded and has to be asked again.
+
+**Every financial write is idempotent.** Creating an entry, correcting one, amending a settlement
+and restoring a backup require an `Idempotency-Key` header; every other financial mutation
+honours one. A retry with the same key replays the original response instead of applying twice.
+
 **Two-person delete.** Deleting moves a row to Deleted Records with every original field
 intact (`deletedAt`/`deletedById` on the row itself — nothing is copied or summarised).
 Permanent deletion requires `deletedById !== you`, so:
@@ -300,23 +341,34 @@ B deletes  →  only A can destroy it
 ```
 
 Before the row goes, a full snapshot is written to `ledger.LedgerAuditLog` inside the same
-transaction. That entry is the only trace that survives, which is exactly why it exists.
+transaction. That entry is the only trace that survives, which is exactly why it exists. Only
+records of the still-open session can be destroyed; a settled session keeps its full history.
+
+The audit log is append-only for the application (a trigger refuses UPDATE, DELETE and TRUNCATE)
+and is not deleted with its partnership. It is not tamper-proof against a database administrator -
+see the trust boundary in [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md).
 
 **Group isolation.** Every repository function takes a `groupId` and folds it into the `WHERE`
 clause. There is deliberately no "find by id" that does not also require the group, so an id
 from another partnership cannot resolve.
 
 **Sessions.** Exactly one active session per group, enforced by a partial unique index
-(`WHERE status = 'active'`), not just by the route. `POST /settlement/close` takes a
-`SELECT … FOR UPDATE` on the active session, so two partners tapping *Start Fresh Session* at
-the same moment cannot produce two settlements for one period; the second gets a clean 409.
+(`WHERE status = 'active'`), not just by the route. Closing takes a `SELECT … FOR UPDATE` on the
+active session - and so does every write to an entry, inside a database trigger. The two
+therefore serialize: an entry either commits first and is in the settlement, or arrives after the
+close and is refused. It can never land in a closed session that its settlement does not include.
 
 ---
 
 ## The settlement maths
 
-All arithmetic runs on **integer paise** (`backend/src/services/money.ts`). Floating-point
-rupees drift, and a partnership ledger whose two sides stop reconciling is worse than useless.
+All arithmetic runs on **integer paise held as BigInt** (`backend/src/services/money.ts`).
+Floating-point rupees drift, and a partnership ledger whose two sides stop reconciling is worse
+than useless. Amounts reach the API only as decimal **strings** (`"1250.50"`), converted digit by
+digit; anything with more than two decimals, an exponent, a sign, whitespace or any other
+coercible form is rejected rather than rounded, and so is a JSON number. When the two partners'
+nets differ by an odd number of paise, the indivisible paise is reported as
+`roundingResidualPaise` rather than hidden.
 
 Each partner's `net` is what they took in minus what they paid out — i.e. how much of the
 partnership's money they are currently holding, negative meaning they are out of pocket.
@@ -387,9 +439,16 @@ src/
 is a real server check against the PIN hash; app state is cleared on lock, so nothing is held
 in memory behind the lock screen.
 
-**Live sync** is server-sent events keyed by group code, plus a re-sync when the tab becomes
+**Live sync** is server-sent events keyed by group id, plus a re-sync when the tab becomes
 visible again — a backgrounded phone loses the socket silently, and both partners' screens
-have to agree after a commute.
+have to agree after a commute. The stream is opened with a 60-second, single-use ticket
+(`POST /api/events/ticket`); the session token never appears in a URL, and the stream ends
+when its session is revoked.
+
+**The support console** needs a 16+ character password, a TOTP code (required in production)
+and an operator name. Every access is written to an append-only access log, and opening a
+client's account gives a 30-minute **read-only** view - support can never record, change or
+approve anything as a partner.
 
 **Categories are type-aware.** Expenses use Materials / Labour / Machinery / Transport / Other;
 receipts use Sales / Job Work / Advance / Other. The single list in the brief would have put

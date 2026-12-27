@@ -12,6 +12,8 @@ const COPY: Record<Step, { title: string; hint: string }> = {
   confirm: { title: 'Confirm new PIN', hint: 'Enter the new PIN once more.' },
 };
 
+/// The PIN this account signs in and unlocks with. Changing it always takes the current one, and
+/// signs out every other device.
 export function ChangePinScreen() {
   const navigate = useNavigate();
   const [step, setStep] = useState<Step>('current');
@@ -36,9 +38,11 @@ export function ChangePinScreen() {
       setDone(true);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not change your PIN.');
-      // Send them back to whichever step the server rejected, cleared.
+      // Back to whichever step was refused, cleared.
       if (err instanceof ApiError && err.status === 401) {
         setCurrent('');
+        setNext('');
+        setConfirm('');
         setStep('current');
       } else {
         setNext('');
@@ -78,8 +82,7 @@ export function ChangePinScreen() {
         <div className="screen screen--nonav" style={{ paddingTop: 40, textAlign: 'center' }}>
           <div style={{ fontSize: 22, fontWeight: 800, marginBottom: 6 }}>PIN updated</div>
           <p style={{ color: 'var(--text-muted)' }}>
-            Your new PIN is active on this device. Any other device signed in to this account has
-            been logged out.
+            Sign in and unlock with the new PIN from now on. Your other devices have been signed out.
           </p>
           <div style={{ height: 18 }} />
           <button className="btn" onClick={() => navigate('/settings', { replace: true })}>

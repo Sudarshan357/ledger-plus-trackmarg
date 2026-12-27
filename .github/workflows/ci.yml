@@ -1,0 +1,86 @@
+# Every pull request and every push to main must pass this before it can reach production.
+#
+# Branch protection on `main` (a GitHub setting, not a file) must list the jobs below as required
+# checks, and Render must deploy from a deploy hook or `autoDeploy: false` - otherwise a push still
+# reaches production without waiting for any of this. See docs/audit/REMEDIATION_2026-10-07.md.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Typecheck, tests (real Postgres), browser E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # The suite creates and drops its own databases on this server (backend/src/test/globalSetup.ts).
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # Lifecycle scripts off: nothing a dependency ships runs with this job's environment. The
+      # two that are needed are run explicitly.
+      - run: npm ci --ignore-scripts
+      - run: npx prisma generate
+      - run: npm rebuild esbuild @swc/core
+      - name: Typecheck
+        run: npm run lint
+      - name: Tests (unit, integration, concurrency, migrations - real PostgreSQL 17)
+        run: npx vitest run
+      # The same suite with the app connected as the least-privilege runtime role production uses
+      # (migration 0013, docs/DATABASE_ROLES.md): proves that role is enough for every tested path.
+      - name: Tests again, app connected as the runtime role
+        run: TEST_AS_RUNTIME_ROLE=1 npx vitest run
+      - name: Production web build
+        run: npm run build
+      - name: Browser E2E against the production build
+        run: |
+          npx playwright install --with-deps chromium
+          E2E=1 npx vitest run backend/src/e2e.browser.test.ts
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Fails on any critical advisory anywhere in the tree, and on any high advisory in what ships,
+      # except dated, reviewed risk acceptances for build-only tooling (scripts/audit-gate.mjs).
+      - run: npm ci --ignore-scripts
+      - run: node scripts/audit-gate.mjs
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

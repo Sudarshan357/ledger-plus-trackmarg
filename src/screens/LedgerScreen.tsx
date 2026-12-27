@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../api/client';
+import { api, ApiError, newIdempotencyKey } from '../api/client';
 import { useApp } from '../state/AppContext';
+import { useSync } from '../state/SyncContext';
+import { decimalToPaise, formatRupeesExact } from '../../backend/src/domain/ledgerDomain';
 import { TransactionRow } from '../components/TransactionRow';
 import { ConfirmSheet, Empty, Spinner } from '../components/ui';
 import { CalendarIcon, CloseIcon, PlusIcon, SearchIcon } from '../components/Icons';
@@ -14,6 +16,7 @@ type Scope = 'session' | 'all';
 export function LedgerScreen() {
   const navigate = useNavigate();
   const { me, transactions, pendingApproval, deleteTransaction } = useApp();
+  const { ops } = useSync();
 
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [partnerFilter, setPartnerFilter] = useState<string>('all');
@@ -26,6 +29,8 @@ export function LedgerScreen() {
   const [allTxns, setAllTxns] = useState<Transaction[] | null>(null);
   const [loadingAll, setLoadingAll] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Transaction | null>(null);
+  const [deleteKey, setDeleteKey] = useState(newIdempotencyKey());
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // The Ledger shows the current session by default. A date range that cannot reach past
@@ -35,8 +40,20 @@ export function LedgerScreen() {
     if (scope !== 'all') return;
     let cancelled = false;
     setLoadingAll(true);
-    api<{ transactions: Transaction[] }>('/transactions?scope=all')
-      .then((data) => !cancelled && setAllTxns(data.transactions))
+    // The all-sessions list is paginated on the server; follow the cursor to the end.
+    (async () => {
+      const rows: Transaction[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: { transactions: Transaction[]; nextCursor: string | null } = await api(
+          `/transactions?scope=all&limit=1000${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+        );
+        rows.push(...page.transactions);
+        cursor = page.nextCursor;
+      } while (cursor && !cancelled);
+      return rows;
+    })()
+      .then((rows) => !cancelled && setAllTxns(rows))
       .catch(() => !cancelled && setAllTxns([]))
       .finally(() => !cancelled && setLoadingAll(false));
     return () => {
@@ -73,8 +90,15 @@ export function LedgerScreen() {
   const confirmDelete = async () => {
     if (!pendingDelete) return;
     setBusy(true);
+    setNotice(null);
     try {
-      await deleteTransaction(pendingDelete.id);
+      const { applied } = await deleteTransaction(pendingDelete.id, deleteKey);
+      if (!applied) {
+        setNotice('This entry is more than 10 minutes old, so your partner has been asked to approve deleting it.');
+      }
+      setPendingDelete(null);
+    } catch (err) {
+      setNotice(err instanceof ApiError ? err.message : 'Could not delete that entry.');
       setPendingDelete(null);
     } finally {
       setBusy(false);
@@ -247,6 +271,32 @@ export function LedgerScreen() {
 
       <div style={{ height: 14 }} />
 
+      {notice && (
+        <p className="edit-window-note edit-window-note--warn" role="status">
+          {notice}
+        </p>
+      )}
+
+      {scope === 'session' &&
+        ops
+          .filter((o) => o.kind === 'partnership.entry.create' && o.status !== 'synced')
+          .map((op) => (
+            <div key={op.id} className="entry-row entry-row--pending">
+              <div className="entry-main">
+                <div className="entry-label">
+                  {op.display.type === 'received' ? 'Received' : 'Expense'} · {String(op.display.category ?? '')}
+                </div>
+                <div className="entry-meta">
+                  {String(op.display.ownerName ?? '')} · {String(op.display.date ?? '')} ·{' '}
+                  {op.status === 'failed' || op.status === 'conflict' ? (
+                    <button className="link-button" onClick={() => navigate('/sync')}>Couldn't sync — review</button>
+                  ) : op.status === 'syncing' ? 'Syncing…' : 'Pending sync'}
+                </div>
+              </div>
+              <div className="entry-amount">{formatRupeesExact(decimalToPaise(String(op.display.amount ?? '0')) ?? 0n)}</div>
+            </div>
+          ))}
+
       {loadingAll && allTxns === null ? (
         <Spinner />
       ) : visible.length === 0 ? (
@@ -283,7 +333,11 @@ export function LedgerScreen() {
               (txn.createdById === me.user.id || txn.ownerId === me.user.id) &&
               txn.sessionId === me.session.id
             }
-            onDelete={() => setPendingDelete(txn)}
+            onDelete={() => {
+              // A new key per deletion the partner confirms; retries of that one confirmation reuse it.
+              setDeleteKey(newIdempotencyKey());
+              setPendingDelete(txn);
+            }}
             // Same rule as delete: only the partner who recorded it, or whose entry it is, and
             // only in the still-open session - a settled one is history.
             canEdit={
@@ -309,7 +363,8 @@ export function LedgerScreen() {
             <>
               This entry will leave the ledger and move to{' '}
               <strong>Settings → Deleted Records</strong>. Nothing is lost — only your partner
-              can remove it permanently from there.
+              can remove it permanently from there. If it was recorded more than 10 minutes ago,
+              your partner is asked to approve the deletion first.
             </>
           }
           confirmLabel="Delete"

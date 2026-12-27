@@ -27,8 +27,8 @@ export function OfflineBanner() {
     <div className="offline-bar" role="status">
       <span className="offline-dot" aria-hidden="true" />
       <span className="offline-text">
-        Offline — showing your ledger as it was{lastSyncedAt ? ` ${ago(lastSyncedAt)}` : ''}. You
-        can look, but not save.
+        Offline — figures as they were{lastSyncedAt ? ` ${ago(lastSyncedAt)}` : ''}. New entries are
+        saved on this device and sync automatically when you're back online.
       </span>
     </div>
   );

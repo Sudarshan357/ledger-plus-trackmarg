@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import * as transactionsRepo from '../db/repositories/transactions.repository.js';
+import { prisma } from '../db/prisma.js';
 import { CHART_CATEGORY_ORDER } from '../services/categories.js';
 import { computeSettlement, toPaise, toRupees } from '../services/money.js';
 import { serializePartnerTotals } from '../services/serializers.js';
@@ -9,22 +9,32 @@ import { auth } from '../middleware/auth.js';
 
 export const reportsRouter = Router();
 
-// Reports are CALENDAR-scoped, not session-scoped: "August 2026" means everything that
-// happened in August 2026, whichever accounting session it happened to fall in. The Home
-// dashboard and settlement are session-scoped instead - those answer "where do we stand right
-// now", which is a different question from "what did this month look like".
+// Reports are CALENDAR-scoped, not session-scoped: "August 2026" means everything dated in August
+// 2026, whichever session it fell in. A reversal carries its original's date, so a corrected
+// month reports the corrected figures.
+//
+// Aggregated in SQL: the database returns one row per (owner, type, category) for the period, so
+// a report costs the same however many years of entries the partnership has.
 
-function monthRange(period: string): { start: Date; end: Date; label: string } {
-  const match = /^(\d{4})-(\d{2})$/.exec(period);
-  if (!match) throw new HttpError(400, 'Expected a period of the form YYYY-MM');
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  if (month < 1 || month > 12) throw new HttpError(400, 'Expected a period of the form YYYY-MM');
+const MIN_YEAR = 1900;
+const MAX_YEAR = 2999;
+
+function pad(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function monthRange(period: string): { start: string; end: string; label: string } {
+  const match = /^([0-9]{4})-([0-9]{2})$/.exec(period);
+  const year = match ? Number(match[1]) : NaN;
+  const month = match ? Number(match[2]) : NaN;
+  if (!match || month < 1 || month > 12 || year < MIN_YEAR || year > MAX_YEAR) {
+    throw new HttpError(400, 'Expected a period of the form YYYY-MM', 'INVALID_PERIOD');
+  }
+  const nextYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
   return {
-    start: new Date(Date.UTC(year, month - 1, 1)),
-    // Exclusive upper bound. Day 0 of the next month would be the last day of this one, which
-    // would silently drop every transaction dated on it.
-    end: new Date(Date.UTC(year, month, 1)),
+    start: `${year}-${pad(month)}-01`,
+    end: `${nextYear}-${pad(nextMonth)}-01`,
     label: new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString('en-IN', {
       month: 'short',
       year: 'numeric',
@@ -33,15 +43,13 @@ function monthRange(period: string): { start: Date; end: Date; label: string } {
   };
 }
 
-function yearRange(period: string): { start: Date; end: Date; label: string } {
-  const match = /^(\d{4})$/.exec(period);
-  if (!match) throw new HttpError(400, 'Expected a period of the form YYYY');
-  const year = Number(match[1]);
-  return {
-    start: new Date(Date.UTC(year, 0, 1)),
-    end: new Date(Date.UTC(year + 1, 0, 1)),
-    label: String(year),
-  };
+function yearRange(period: string): { start: string; end: string; label: string } {
+  const match = /^([0-9]{4})$/.exec(period);
+  const year = match ? Number(match[1]) : NaN;
+  if (!match || year < MIN_YEAR || year > MAX_YEAR) {
+    throw new HttpError(400, 'Expected a period of the form YYYY', 'INVALID_PERIOD');
+  }
+  return { start: `${year}-01-01`, end: `${year + 1}-01-01`, label: String(year) };
 }
 
 reportsRouter.get('/', async (req, res, next) => {
@@ -51,18 +59,34 @@ reportsRouter.get('/', async (req, res, next) => {
     const period = String(req.query.period || '');
     const { start, end, label } = mode === 'yearly' ? yearRange(period) : monthRange(period);
 
-    const { partners } = await loadPartners(groupId);
-    const all = await transactionsRepo.listLiveByGroup(groupId);
-    const inPeriod = all.filter((row) => row.date >= start && row.date < end);
+    const [{ partners }, groups] = await Promise.all([
+      loadPartners(groupId),
+      prisma.$queryRaw<Array<{ ownerId: string; type: string; category: string; total: string; count: bigint }>>`
+        SELECT "ownerId", "type", "category",
+               SUM(CASE WHEN "reversalOfId" IS NULL THEN "amount" ELSE -"amount" END)::text AS "total",
+               COUNT(*) AS "count"
+        FROM "ledger"."LedgerTransaction"
+        WHERE "groupId" = ${groupId}
+          AND "deletedAt" IS NULL
+          AND "date" >= ${start}::date
+          AND "date" < ${end}::date
+        GROUP BY "ownerId", "type", "category"
+      `,
+    ]);
 
-    const computation = computeSettlement(partners, inPeriod);
+    // Each group row is already signed and summed exactly by the database; feeding them through
+    // the same computation keeps reports and settlements on one definition of the maths.
+    const computation = computeSettlement(
+      partners,
+      groups.map((g) => ({ ownerId: g.ownerId, type: g.type, amount: g.total })),
+    );
 
-    // Expense categories only - the chart is titled "Expenses by category". Every known
-    // category is emitted even at zero so the axis stays stable as a month fills up.
-    const byCategoryPaise = new Map<string, number>(CHART_CATEGORY_ORDER.map((c) => [c, 0]));
-    for (const row of inPeriod) {
-      if (row.type !== 'expense') continue;
-      byCategoryPaise.set(row.category, (byCategoryPaise.get(row.category) ?? 0) + toPaise(row.amount));
+    const byCategoryPaise = new Map<string, bigint>(CHART_CATEGORY_ORDER.map((c) => [c, 0n]));
+    let transactionCount = 0;
+    for (const g of groups) {
+      transactionCount += Number(g.count);
+      if (g.type !== 'expense') continue;
+      byCategoryPaise.set(g.category, (byCategoryPaise.get(g.category) ?? 0n) + toPaise(g.total));
     }
 
     res.json({
@@ -72,11 +96,8 @@ reportsRouter.get('/', async (req, res, next) => {
       received: toRupees(computation.totalReceived),
       expense: toRupees(computation.totalExpense),
       profit: toRupees(computation.totalProfit),
-      transactionCount: inPeriod.length,
-      byCategory: [...byCategoryPaise.entries()].map(([category, paise]) => ({
-        category,
-        amount: toRupees(paise),
-      })),
+      transactionCount,
+      byCategory: [...byCategoryPaise.entries()].map(([category, paise]) => ({ category, amount: toRupees(paise) })),
       perPartner: computation.partners.map(serializePartnerTotals),
     });
   } catch (err) {

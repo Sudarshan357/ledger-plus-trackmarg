@@ -29,6 +29,32 @@ export function listLiveByGroup(
   });
 }
 
+/// One page of live rows across every session, newest first. The id tie-break makes the order
+/// total, so a cursor never skips or repeats a row.
+export async function listLiveByGroupPage(
+  groupId: string,
+  page: { limit: number; cursor?: string },
+  client: DbClient = prisma,
+): Promise<{ rows: LedgerTransaction[]; nextCursor: string | null }> {
+  const rows = await client.ledgerTransaction.findMany({
+    where: { groupId, deletedAt: null },
+    orderBy: [{ date: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+    take: page.limit + 1,
+    ...(page.cursor ? { cursor: { id: page.cursor }, skip: 1 } : {}),
+  });
+  const hasMore = rows.length > page.limit;
+  const pageRows = hasMore ? rows.slice(0, page.limit) : rows;
+  return { rows: pageRows, nextCursor: hasMore ? pageRows[pageRows.length - 1].id : null };
+}
+
+/// Rows that correct or reverse the given entry, and the entry it corrects if it is one itself.
+export function listLineage(groupId: string, transactionId: string, client: DbClient = prisma) {
+  return client.ledgerTransaction.findMany({
+    where: { groupId, OR: [{ reversalOfId: transactionId }, { correctionOfId: transactionId }] },
+    orderBy: { createdAt: 'asc' },
+  });
+}
+
 export function listDeleted(groupId: string, client: DbClient = prisma): Promise<LedgerTransaction[]> {
   return client.ledgerTransaction.findMany({
     where: { groupId, deletedAt: { not: null } },
@@ -55,6 +81,10 @@ export function create(
     amount: Prisma.Decimal | string;
     date: Date;
     notes: string;
+    /// Offline attribution. The ledger itself is resolved and pinned by the database trigger.
+    clientTransactionId?: string | null;
+    source?: 'online' | 'offline-sync';
+    operationId?: string | null;
   },
   client: DbClient = prisma,
 ): Promise<LedgerTransaction> {

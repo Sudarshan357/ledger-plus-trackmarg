@@ -7,6 +7,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { buildApp } from './app.js';
 import { prisma } from './db/prisma.js';
+import { key, purgeGroup, signIn, signUp } from './test/helpers.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -23,6 +24,8 @@ let tokenA = '';
 let tokenB = '';
 let userA = '';
 let userB = '';
+/// Partner B's PIN.
+const PIN_B = '778899';
 
 const authed = (token: string) => ({ Authorization: `Bearer ${token}` });
 
@@ -39,20 +42,13 @@ async function settleWithApproval(requester: string, approver: string) {
 afterAll(async () => {
   // Deleting the group cascades to users, members, sessions, transactions, settlements and
   // audit logs - both schemas, via the FKs declared in the migration.
-  if (groupId) await prisma.group.delete({ where: { id: groupId } }).catch(() => undefined);
+  if (groupId) await purgeGroup(groupId).catch(() => undefined);
   await prisma.$disconnect();
 });
 
 describe('Ledger+ two-user partnership flow', () => {
   beforeAll(async () => {
-    const res = await request(app).post('/api/auth/register').send({
-      mode: 'create',
-      name: 'Sahadev Pol',
-      phone: PHONE_A,
-      pin: '4821',
-      confirmPin: '4821',
-      businessName: 'S S Hydraulics & Fabrication',
-    });
+    const { res } = await signUp({ mode: 'create', name: 'Sahadev Pol', phone: PHONE_A, businessName: 'S S Hydraulics & Fabrication' }, '4821');
     expect(res.status).toBe(201);
     tokenA = res.body.token;
     userA = res.body.user.id;
@@ -60,8 +56,8 @@ describe('Ledger+ two-user partnership flow', () => {
     groupId = res.body.group.id;
   });
 
-  it('creates a Trackmarg group code in the TM-#### shape', async () => {
-    expect(groupCode).toMatch(/^TM\d{4}$/);
+  it('creates a Trackmarg group code in the TM-###### shape', async () => {
+    expect(groupCode).toMatch(/^TM\d{6}$/);
     const res = await request(app).get('/api/account/me').set(authed(tokenA));
     expect(res.status).toBe(200);
     // Stored normalized, displayed with the hyphen.
@@ -69,38 +65,51 @@ describe('Ledger+ two-user partnership flow', () => {
     expect(res.body.session.seq).toBe(1);
   });
 
-  it('lets the second partner join with that code', async () => {
+  it('does not let anyone join with the group code alone', async () => {
+    // The code identifies the partnership at sign-in. It authorizes nothing (audit C-2).
     const res = await request(app).post('/api/auth/register').send({
+      mode: 'join', name: 'Code Only', phone: `5${suffix}`, groupCode, pin: '1234', confirmPin: '1234',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVITE_REQUIRED');
+  });
+
+  it('lets the second partner join with an invite link from the first', async () => {
+    const invite = await request(app).post('/api/invites').set(authed(tokenA));
+    expect(invite.status).toBe(201);
+    expect(invite.body.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // The open invite can be seen by the partnership - never its token again.
+    const open = await request(app).get('/api/invites').set(authed(tokenA));
+    expect(open.body.invite.id).toBe(invite.body.invite.id);
+    expect(JSON.stringify(open.body)).not.toContain(invite.body.token);
+
+    const { res } = await signUp({
       mode: 'join',
       name: 'Pandurang Patil',
       phone: PHONE_B,
-      pin: '778899',
-      confirmPin: '778899',
-      groupCode: `${groupCode.slice(0, 2)}-${groupCode.slice(2)}`, // typed WITH the hyphen
-    });
+      // Pasted as the whole link, the way it arrives in a message.
+      inviteToken: `https://ledger.example/#/join?invite=${invite.body.token}`,
+    }, PIN_B);
     expect(res.status).toBe(201);
     tokenB = res.body.token;
     userB = res.body.user.id;
     expect(res.body.group.code).toBe(groupCode);
+
+    // Single use.
+    const { res: reused } = await signUp({ mode: 'join', name: 'Second Use', phone: `4${suffix}`, inviteToken: invite.body.token });
+    expect(reused.status).toBe(404);
+    expect(reused.body.code).toBe('INVITE_INVALID');
   });
 
-  it('refuses a third partner', async () => {
-    const res = await request(app).post('/api/auth/register').send({
-      mode: 'join',
-      name: 'Third Person',
-      phone: `7${suffix}`,
-      pin: '1234',
-      confirmPin: '1234',
-      groupCode,
-    });
-    expect(res.status).toBe(409);
+  it('refuses a third partner, and will not even issue an invite for one', async () => {
+    const invite = await request(app).post('/api/invites').set(authed(tokenA));
+    expect(invite.status).toBe(409);
+    expect(invite.body.code).toBe('MEMBER_LIMIT');
   });
 
   it('rejects a PIN that is not 4-6 digits, and a mismatched confirmation', async () => {
-    const short = await request(app).post('/api/auth/register').send({
-      mode: 'create', name: 'Nope', phone: `6${suffix}`, pin: '123', confirmPin: '123',
-    });
-    expect(short.status).toBe(400);
+    const short = await signUp({ mode: 'create', name: 'Nope', phone: `6${suffix}` }, '123');
+    expect(short.res.status).toBe(400);
 
     const mismatch = await request(app).post('/api/auth/register').send({
       mode: 'create', name: 'Nope', phone: `6${suffix}`, pin: '1234', confirmPin: '9999',
@@ -109,8 +118,8 @@ describe('Ledger+ two-user partnership flow', () => {
   });
 
   it('shares one ledger: what A records, B sees', async () => {
-    const created = await request(app).post('/api/transactions').set(authed(tokenA)).send({
-      type: 'received', category: 'Sales', amount: 100000, date: '2026-08-21', notes: 'Advance Pc200',
+    const created = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+      type: 'received', category: 'Sales', amount: '100000', date: '2026-08-21', notes: 'Advance Pc200',
     });
     expect(created.status).toBe(201);
     expect(created.body.transaction.ownerName).toBe('Sahadev Pol');
@@ -122,8 +131,8 @@ describe('Ledger+ two-user partnership flow', () => {
   });
 
   it('shares one ledger in the other direction too', async () => {
-    const created = await request(app).post('/api/transactions').set(authed(tokenB)).send({
-      type: 'expense', category: 'Materials', amount: 50, date: '2026-08-21',
+    const created = await request(app).post('/api/transactions').set(authed(tokenB)).set('Idempotency-Key', key()).send({
+      type: 'expense', category: 'Materials', amount: '50', date: '2026-08-21',
     });
     expect(created.status).toBe(201);
 
@@ -132,8 +141,8 @@ describe('Ledger+ two-user partnership flow', () => {
   });
 
   it('defaults the owner to the signed-in partner', async () => {
-    const res = await request(app).post('/api/transactions').set(authed(tokenA)).send({
-      type: 'expense', category: 'Labour', amount: 2000, date: '2026-08-21',
+    const res = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+      type: 'expense', category: 'Labour', amount: '2000', date: '2026-08-21',
     });
     expect(res.status).toBe(201);
     expect(res.body.transaction.ownerId).toBe(userA);
@@ -149,8 +158,8 @@ describe('Ledger+ two-user partnership flow', () => {
     // B's side, and a hard-coded total here would break every time one of them changes.
     const before = await expenseOf(userB);
 
-    const res = await request(app).post('/api/transactions').set(authed(tokenA)).send({
-      type: 'expense', category: 'Transport', amount: 300, date: '2026-08-21',
+    const res = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+      type: 'expense', category: 'Transport', amount: '300', date: '2026-08-21',
       ownerId: userB,
       // Forged creator - must be ignored. Who typed an entry is never taken from the body.
       createdById: userB,
@@ -198,23 +207,21 @@ describe('Ledger+ two-user partnership flow', () => {
   });
 
   it('refuses to file an entry for somebody outside the partnership', async () => {
-    const outsider = await request(app).post('/api/auth/register').send({
-      mode: 'create', name: 'Outsider', phone: `4${suffix}`, pin: '3333', confirmPin: '3333',
-    });
+    const { res: outsider } = await signUp({ mode: 'create', name: 'Outsider', phone: `4${suffix}` }, '3333');
     try {
-      const res = await request(app).post('/api/transactions').set(authed(tokenA)).send({
-        type: 'expense', category: 'Labour', amount: 10, date: '2026-08-21',
+      const res = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+        type: 'expense', category: 'Labour', amount: '10', date: '2026-08-21',
         ownerId: outsider.body.user.id,
       });
       expect(res.status).toBe(400);
 
       // A made-up id is refused too, rather than silently becoming the caller's own entry.
-      const bogus = await request(app).post('/api/transactions').set(authed(tokenA)).send({
-        type: 'expense', category: 'Labour', amount: 10, date: '2026-08-21', ownerId: 'not-a-user',
+      const bogus = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+        type: 'expense', category: 'Labour', amount: '10', date: '2026-08-21', ownerId: 'not-a-user',
       });
       expect(bogus.status).toBe(400);
     } finally {
-      await prisma.group.delete({ where: { id: outsider.body.group.id } }).catch(() => undefined);
+      await purgeGroup(outsider.body.group.id).catch(() => undefined);
     }
   });
 
@@ -235,8 +242,8 @@ describe('Ledger+ two-user partnership flow', () => {
   it('computes the settlement exactly as the reference does', async () => {
     // A: received 100000 + 10000 = 110000, expense 2000  -> net  108000
     // B: received 0,               expense 50            -> net     -50
-    await request(app).post('/api/transactions').set(authed(tokenA)).send({
-      type: 'received', category: 'Job Work', amount: 10000, date: '2026-08-21',
+    await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+      type: 'received', category: 'Job Work', amount: '10000', date: '2026-08-21',
     });
 
     const res = await request(app).get('/api/transactions/overview').set(authed(tokenA));
@@ -416,8 +423,8 @@ describe('Ledger+ two-user partnership flow', () => {
     });
 
     it('files new entries against the new session only', async () => {
-      const created = await request(app).post('/api/transactions').set(authed(tokenA)).send({
-        type: 'received', category: 'Sales', amount: 500, date: '2026-08-22',
+      const created = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+        type: 'received', category: 'Sales', amount: '500', date: '2026-08-22',
       });
       expect(created.status).toBe(201);
 
@@ -443,8 +450,8 @@ describe('Ledger+ two-user partnership flow', () => {
     let approvalId = '';
 
     beforeAll(async () => {
-      await request(app).post('/api/transactions').set(authed(tokenA)).send({
-        type: 'received', category: 'Sales', amount: 8000, date: '2026-08-22',
+      await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+        type: 'received', category: 'Sales', amount: '8000', date: '2026-08-22',
       });
       const res = await request(app).post('/api/approvals/close-session').set(authed(tokenA));
       expect(res.status).toBe(202);
@@ -491,8 +498,8 @@ describe('Ledger+ two-user partnership flow', () => {
     });
 
     it('lets a request be rejected, and the live session survives', async () => {
-      await request(app).post('/api/transactions').set(authed(tokenB)).send({
-        type: 'expense', category: 'Labour', amount: 700, date: '2026-08-22',
+      await request(app).post('/api/transactions').set(authed(tokenB)).set('Idempotency-Key', key()).send({
+        type: 'expense', category: 'Labour', amount: '700', date: '2026-08-22',
       });
       const req = await request(app).post('/api/approvals/close-session').set(authed(tokenB));
       expect(req.status).toBe(202);
@@ -550,9 +557,12 @@ describe('Ledger+ two-user partnership flow', () => {
       expect(seen.body.settlement.paidById).toBe(userA);
       expect(seen.body.settlement.paidAt).toBeTruthy();
 
-      // Un-marking returns it to "not yet paid", the conservative direction, so it needs no
-      // permission from anyone.
-      expect((await request(app).delete(`/api/settlement/history/${settlementId}/paid`).set(authed(tokenB))).status).toBe(200);
+      // Withdrawing a payment confirmation rewrites settled history, so it needs a reason and the
+      // other partner's approval - one partner cannot flip it back on their own.
+      expect((await request(app).delete(`/api/settlement/history/${settlementId}/paid`).set(authed(tokenB)).send({ reason: 'mis-tap' })).status).toBe(409);
+      const unmark = await request(app).post('/api/approvals/unmark-paid').set(authed(tokenB)).send({ settlementId, reason: 'Payment bounced' });
+      expect(unmark.status).toBe(202);
+      expect((await request(app).post(`/api/approvals/${unmark.body.approvalId}/approve`).set(authed(tokenA))).status).toBe(200);
       expect((await request(app).get(`/api/settlement/history/${settlementId}`).set(authed(tokenA))).body.settlement.paid).toBe(false);
     });
 
@@ -570,8 +580,8 @@ describe('Ledger+ two-user partnership flow', () => {
       const before = (await request(app).get(`/api/settlement/history/${settlementId}`).set(authed(tokenA)))
         .body.settlement;
 
-      const req = await request(app).post('/api/approvals/amend-settlement').set(authed(tokenA)).send({
-        settlementId, type: 'expense', category: 'Transport', amount: 500,
+      const req = await request(app).post('/api/approvals/amend-settlement').set(authed(tokenA)).set('Idempotency-Key', key()).send({
+        settlementId, type: 'expense', category: 'Transport', amount: '500',
         date: '2026-08-22', notes: 'forgotten diesel', ownerId: userA,
       });
       expect(req.status).toBe(202);
@@ -597,26 +607,21 @@ describe('Ledger+ two-user partnership flow', () => {
     });
 
     it('refuses an amendment for a settlement in another partnership', async () => {
-      const other = await request(app).post('/api/auth/register').send({
-        mode: 'create', name: 'Elsewhere', phone: `3${suffix}`, pin: '4444', confirmPin: '4444',
-      });
+      const { res: other } = await signUp({ mode: 'create', name: 'Elsewhere', phone: `3${suffix}` }, '4444');
       try {
-        const res = await request(app).post('/api/approvals/amend-settlement').set(authed(other.body.token)).send({
-          settlementId, type: 'expense', category: 'Labour', amount: 10, date: '2026-08-22',
+        const res = await request(app).post('/api/approvals/amend-settlement').set(authed(other.body.token)).set('Idempotency-Key', key()).send({
+          settlementId, type: 'expense', category: 'Labour', amount: '10', date: '2026-08-22',
         });
         expect(res.status).toBe(404);
       } finally {
-        await prisma.group.delete({ where: { id: other.body.group.id } }).catch(() => undefined);
+        await purgeGroup(other.body.group.id).catch(() => undefined);
       }
     });
   });
 
   describe('group isolation and account security', () => {
     it('never returns another partnership\'s data', async () => {
-      const other = await request(app).post('/api/auth/register').send({
-        mode: 'create', name: 'Outsider', phone: `5${suffix}`, pin: '1111', confirmPin: '1111',
-        businessName: 'Other Firm',
-      });
+      const { res: other } = await signUp({ mode: 'create', name: 'Outsider', phone: `5${suffix}`, businessName: 'Other Firm' }, '1111');
       expect(other.status).toBe(201);
       const outsiderToken = other.body.token;
 
@@ -638,7 +643,7 @@ describe('Ledger+ two-user partnership flow', () => {
           expect(poke.status).toBe(404);
         }
       } finally {
-        await prisma.group.delete({ where: { id: other.body.group.id } }).catch(() => undefined);
+        await purgeGroup(other.body.group.id).catch(() => undefined);
       }
     });
 
@@ -646,9 +651,7 @@ describe('Ledger+ two-user partnership flow', () => {
       expect((await request(app).get('/api/transactions')).status).toBe(401);
       expect((await request(app).get('/api/transactions').set(authed('nonsense'))).status).toBe(401);
 
-      const login = await request(app).post('/api/auth/login').send({
-        groupCode, phone: PHONE_B, pin: '778899',
-      });
+      const login = await signIn({ phone: PHONE_B, pin: PIN_B });
       expect(login.status).toBe(200);
       const throwaway = login.body.token;
 
@@ -678,26 +681,33 @@ describe('Ledger+ two-user partnership flow', () => {
       expect((await request(app).post('/api/account/unlock').set(authed(tokenA)).send({ pin: '4821' })).status).toBe(401);
     });
 
-    it('rejects a login for a group the user does not belong to', async () => {
-      const res = await request(app).post('/api/auth/login').send({
-        groupCode: 'TM0000', phone: PHONE_A, pin: '551234',
-      });
-      expect([401, 404]).toContain(res.status);
+    it('signs in with phone number and PIN: the new PIN opens A, the old one nothing, and B\'s opens B', async () => {
+      const asA = await signIn({ phone: PHONE_A, pin: '551234' }, { groupCode });
+      expect(asA.status).toBe(200);
+      expect(asA.body.user.id).toBe(userA);
+      expect((await signIn({ phone: PHONE_A, pin: '4821' }, { groupCode })).status).toBe(401);
+      const asB = await signIn({ phone: PHONE_B, pin: PIN_B });
+      expect(asB.body.user.id).toBe(userB);
     });
   });
 
   it('rejects malformed amounts, dates and categories', async () => {
     const cases = [
-      { type: 'received', category: 'Sales', amount: 0, date: '2026-08-22' },
+      { type: 'received', category: 'Sales', amount: '0', date: '2026-08-22' },
       { type: 'received', category: 'Sales', amount: -5, date: '2026-08-22' },
       { type: 'received', category: 'Sales', amount: 'abc', date: '2026-08-22' },
-      { type: 'received', category: 'Sales', amount: 10, date: '21-08-2026' },
+      { type: 'received', category: 'Sales', amount: '10', date: '21-08-2026' },
       // 'Labour' is an expense category; it must not be accepted for a received entry.
-      { type: 'received', category: 'Labour', amount: 10, date: '2026-08-22' },
-      { type: 'transfer', category: 'Sales', amount: 10, date: '2026-08-22' },
+      { type: 'received', category: 'Labour', amount: '10', date: '2026-08-22' },
+      { type: 'transfer', category: 'Sales', amount: '10', date: '2026-08-22' },
+      // Exact-money and calendar rules: JSON numbers, extra precision and impossible dates are refused.
+      { type: 'received', category: 'Sales', amount: 10, date: '2026-08-22' },
+      { type: 'received', category: 'Sales', amount: '1.005', date: '2026-08-22' },
+      { type: 'received', category: 'Sales', amount: '1e3', date: '2026-08-22' },
+      { type: 'received', category: 'Sales', amount: '10', date: '2026-02-31' },
     ];
     for (const body of cases) {
-      const res = await request(app).post('/api/transactions').set(authed(tokenA)).send(body);
+      const res = await request(app).post('/api/transactions').set(authed(tokenA)).set('Idempotency-Key', key()).send(body);
       expect(res.status, JSON.stringify(body)).toBe(400);
     }
   });

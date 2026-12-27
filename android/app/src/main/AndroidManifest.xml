@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- allowBackup off: Android's cloud backup and device-to-device transfer would otherwise copy the
+         WebView's storage - the signed-in session token, the cached ledger, and the offline queue
+         together with the key it is sealed under - off the device (audit F2). The server holds the
+         books; signing in on a new phone brings them back. -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

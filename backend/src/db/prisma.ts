@@ -8,22 +8,22 @@ import { config } from '../env.js';
 // (port 6543), which is the right one for runtime traffic; DDL goes through DIRECT_URL and
 // never touches this client.
 //
-// The pool is capped explicitly. Supabase's connection ceiling is shared with the Trackmarg
-// transport app against the same database, so Ledger+ deliberately keeps a small budget here
-// rather than letting a traffic spike starve the other app. connectionTimeoutMillis makes a
-// checkout fail fast instead of hanging forever when the pooler is unhealthy.
+// The pool is capped explicitly to keep within the pooler's connection budget.
+// connectionTimeoutMillis makes a checkout fail fast instead of hanging forever when the pooler
+// is unhealthy. TLS follows DATABASE_SSL (see env.ts).
 const adapter = new PrismaPg({
   connectionString: config.databaseUrl,
   max: 5,
   idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 10_000,
+  ...(config.databaseSsl ? { ssl: config.databaseSsl } : {}),
 });
 
 export const prisma = new PrismaClient({ adapter });
 
 /// Prisma's defaults are 2s to acquire a connection and 5s to run the transaction. Those are
-/// generous against a local database and far too tight against this one: Supabase is in
-/// ap-northeast-2, every round trip costs 150-800ms, and the multi-step transactions here
+/// generous against a local database and far too tight against a remote one: every round trip to
+/// the hosted database costs 150-800ms, and the multi-step transactions here
 /// (registering a partnership, closing a session, amending a settlement) each make eight to
 /// eleven of them - plus, in some, a `SELECT … FOR UPDATE` that may be waiting on the other
 /// partner's device.

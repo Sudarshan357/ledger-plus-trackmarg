@@ -1,36 +1,45 @@
 import { Router } from 'express';
-import { Prisma } from '@prisma/client';
-import { transaction, prisma } from '../db/prisma.js';
-import * as ledgerSessionsRepo from '../db/repositories/ledgerSessions.repository.js';
 import * as settlementsRepo from '../db/repositories/settlements.repository.js';
 import * as transactionsRepo from '../db/repositories/transactions.repository.js';
-import * as auditLogsRepo from '../db/repositories/auditLogs.repository.js';
 import * as membersRepo from '../db/repositories/members.repository.js';
+import { sessionDigest } from '../db/ledgerLocks.js';
+import { prisma } from '../db/prisma.js';
 import {
+  serializeRevision,
   serializeSession,
   serializeSettlement,
   serializeSettlementComputation,
 } from '../services/serializers.js';
 import { loadActiveSnapshot } from '../services/ledgerQueries.js';
-import { closeActiveSession, markSettlementPaid } from '../services/settlementActions.js';
+import { closeActiveSession, markSettlementPaid, unmarkSettlementPaid } from '../services/settlementActions.js';
+import { runIdempotent, sendOutcome } from '../services/idempotency.js';
+import { parseReason } from '../services/validation.js';
 import { HttpError } from '../middleware/errorHandler.js';
 import { auth } from '../middleware/auth.js';
 import { actorOf, broadcast } from '../services/sse.js';
 
 export const settlementRouter = Router();
 
+function needsApproval(action: string): HttpError {
+  return new HttpError(409, `${action} needs your partner to approve it. Send the request instead.`, 'APPROVAL_REQUIRED');
+}
+
 // ── PREVIEW (the Record Settle screen) ──────────────────────────────────────
-// Nothing is written here. This is the same computation that gets frozen on close, run live,
-// so what a partner approves is exactly what gets stored.
+// Nothing is written. `transactionDigest` identifies exactly the state being previewed; a close
+// approval is bound to it.
 settlementRouter.get('/preview', async (req, res, next) => {
   try {
-    const { groupId } = auth(req);
+    const { groupId, user } = auth(req);
     const { session, computation } = await loadActiveSnapshot(groupId);
-    const count = await transactionsRepo.countInSession(groupId, session.id);
+    const [count, digest] = await Promise.all([
+      transactionsRepo.countInSession(groupId, session.id),
+      sessionDigest(prisma, session.id),
+    ]);
     res.json({
       session: serializeSession(session),
-      ...serializeSettlementComputation(computation),
+      ...serializeSettlementComputation(computation, user.id),
       transactionCount: count,
+      transactionDigest: digest,
     });
   } catch (err) {
     next(err);
@@ -48,98 +57,89 @@ settlementRouter.get('/history', async (req, res, next) => {
   }
 });
 
-/// A closed session's full, read-only report. The stored `summary` snapshot is what is shown,
-/// not a recomputation - a historical settlement must never change because something in the
-/// live ledger did.
+/// A closed session's full, read-only report: the stored snapshot, never a recomputation, plus
+/// every superseded version if it was ever amended.
 settlementRouter.get('/history/:id', async (req, res, next) => {
   try {
     const { groupId } = auth(req);
     const settlement = await settlementsRepo.findByIdAndGroup(req.params.id, groupId);
     if (!settlement) throw new HttpError(404, 'Settlement not found');
-    res.json({ settlement: serializeSettlement(settlement) });
+    const revisions = await prisma.ledgerSettlementRevision.findMany({
+      where: { settlementId: settlement.id, groupId },
+      orderBy: { version: 'asc' },
+    });
+    res.json({ settlement: serializeSettlement(settlement), revisions: revisions.map(serializeRevision) });
   } catch (err) {
     next(err);
   }
 });
 
 // ── CLOSE / START FRESH SESSION ─────────────────────────────────────────────
-// The close itself now lives in services/settlementActions.ts and normally runs only once the
-// other partner has approved it - see routes/approvals.routes.ts. This endpoint stays as the
-// direct path for a partnership that has just one member, where there is nobody to ask.
+// The direct path, for a partnership with one member. With two, closing goes through
+// POST /api/approvals/close-session.
 settlementRouter.post('/close', async (req, res, next) => {
   try {
-    const { user, groupId, groupCode } = auth(req);
-
-    const memberCount = await membersRepo.countByGroup(groupId);
-    if (memberCount >= 2) {
-      throw new HttpError(
-        409,
-        'Starting a fresh session needs your partner to approve it. Send the request from Record Settle.',
-      );
-    }
-
-    const result = await transaction((tx) => closeActiveSession(groupId, groupCode, { id: user.id, name: user.name }, tx));
-
-    broadcast(groupCode, 'session-changed', { reason: 'settled', actor: actorOf(req) });
-    res.status(201).json({
-      settlement: serializeSettlement(result.settlement),
-      session: serializeSession(result.next),
-    });
+    const { user, groupId, group } = auth(req);
+    const groupCode = group.code;
+    const outcome = await runIdempotent(
+      req,
+      { groupId, actorId: user.id },
+      { operation: 'settlement.close', required: false },
+      async (tx) => {
+        if ((await membersRepo.countByGroup(groupId, tx)) >= 2) throw needsApproval('Starting a fresh session');
+        const result = await closeActiveSession(groupId, groupCode, { id: user.id, name: user.name }, tx);
+        return {
+          status: 201,
+          body: { settlement: serializeSettlement(result.settlement), session: serializeSession(result.next) },
+        };
+      },
+    );
+    sendOutcome(res, outcome);
+    if (!outcome.replayed) broadcast(groupId, 'session-changed', { reason: 'settled', actor: actorOf(req) });
   } catch (err) {
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-      next(new HttpError(409, 'This session was just settled on another device. Pull to refresh.'));
-      return;
-    }
     next(err);
   }
 });
 
 // ── MARK THE PAYMENT AS MADE ────────────────────────────────────────────────
-// Calculating who owes whom and the money actually moving are two different events, and until
-// now the ledger could only tell you about the first. Either partner may record it; who did
-// and when is kept, so it is a statement someone made rather than an anonymous flag.
 settlementRouter.post('/history/:id/paid', async (req, res, next) => {
   try {
-    const { user, groupId, groupCode } = auth(req);
-
-    // With two partners this needs the other one to agree, the same as closing or amending -
-    // see routes/approvals.routes.ts. This stays as the direct path for a solo partnership.
-    if ((await membersRepo.countByGroup(groupId)) >= 2) {
-      throw new HttpError(
-        409,
-        'Confirming a payment needs your partner to approve it. Send the request from the settlement.',
-      );
-    }
-
-    const updated = await transaction((tx) => markSettlementPaid(groupId, req.params.id, { id: user.id, name: user.name }, tx));
-
-    broadcast(groupCode, 'session-changed', { reason: 'settlement-paid', actor: actorOf(req) });
-    res.json({ settlement: serializeSettlement(updated) });
+    const { user, groupId } = auth(req);
+    const outcome = await runIdempotent(
+      req,
+      { groupId, actorId: user.id },
+      { operation: 'settlement.mark_paid', required: false },
+      async (tx) => {
+        if ((await membersRepo.countByGroup(groupId, tx)) >= 2) throw needsApproval('Confirming a payment');
+        const updated = await markSettlementPaid(groupId, req.params.id, { id: user.id, name: user.name }, tx);
+        return { status: 200, body: { settlement: serializeSettlement(updated) } };
+      },
+    );
+    sendOutcome(res, outcome);
+    if (!outcome.replayed) broadcast(groupId, 'session-changed', { reason: 'settlement-paid', actor: actorOf(req) });
   } catch (err) {
     next(err);
   }
 });
 
-/// Undo, for the mis-tap. Recorded too - a payment that was marked and then unmarked is
-/// exactly the kind of thing the other partner should be able to see.
+/// Withdrawing a payment confirmation changes settled history, so it needs a reason, and with two
+/// partners it needs the other one's approval (POST /api/approvals/unmark-paid).
 settlementRouter.delete('/history/:id/paid', async (req, res, next) => {
   try {
-    const { user, groupId, groupCode } = auth(req);
-    const settlement = await settlementsRepo.findByIdAndGroup(req.params.id, groupId);
-    if (!settlement) throw new HttpError(404, 'Settlement not found');
-    if (!settlement.paidAt) throw new HttpError(409, 'This settlement is not marked as paid.');
-
-    const updated = await transaction(async (tx) => {
-      const row = await settlementsRepo.setPaid(settlement.id, null, tx);
-      await auditLogsRepo.create({
-        groupId, sessionId: settlement.sessionId, userId: user.id, userName: user.name,
-        action: 'settlement.unmarked_paid', entityId: settlement.id,
-      }, tx);
-      return row;
-    });
-
-    broadcast(groupCode, 'session-changed', { reason: 'settlement-paid', actor: actorOf(req) });
-    res.json({ settlement: serializeSettlement(updated) });
+    const { user, groupId } = auth(req);
+    const reason = parseReason(req.body?.reason);
+    const outcome = await runIdempotent(
+      req,
+      { groupId, actorId: user.id },
+      { operation: 'settlement.unmark_paid', required: false },
+      async (tx) => {
+        if ((await membersRepo.countByGroup(groupId, tx)) >= 2) throw needsApproval('Undoing a payment confirmation');
+        const updated = await unmarkSettlementPaid(groupId, req.params.id, { id: user.id, name: user.name }, reason, tx);
+        return { status: 200, body: { settlement: serializeSettlement(updated) } };
+      },
+    );
+    sendOutcome(res, outcome);
+    if (!outcome.replayed) broadcast(groupId, 'session-changed', { reason: 'settlement-unpaid', actor: actorOf(req) });
   } catch (err) {
     next(err);
   }

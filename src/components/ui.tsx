@@ -55,6 +55,7 @@ export function ConfirmSheet({
   cancelLabel = 'Cancel',
   tone = 'danger',
   busy,
+  disabled,
   onConfirm,
   onCancel,
 }: {
@@ -64,10 +65,14 @@ export function ConfirmSheet({
   cancelLabel?: string;
   tone?: 'danger' | 'primary' | 'green';
   busy?: boolean;
+  disabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
   const toneClass = tone === 'danger' ? 'btn btn--red' : tone === 'green' ? 'btn btn--green' : 'btn';
+  // `busy` means a request is in flight, and is the ONLY thing that may say "Working…".
+  // Callers that also need the button greyed out until their form is complete pass `disabled`:
+  // folding that into `busy` made an incomplete form read as a request that never finished.
   return (
     <div
       className="sheet-backdrop"
@@ -83,10 +88,12 @@ export function ConfirmSheet({
         <h2 className="sheet-title">{title}</h2>
         <div className="sheet-body">{body}</div>
         <div className="btn-row">
+          {/* Cancel stays live while the form is merely incomplete - only an in-flight
+              request may take away the way out. */}
           <button className="btn btn--ghost" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
-          <button className={toneClass} onClick={onConfirm} disabled={busy}>
+          <button className={toneClass} onClick={onConfirm} disabled={busy || disabled}>
             {busy ? 'Working…' : confirmLabel}
           </button>
         </div>

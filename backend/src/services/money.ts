@@ -1,34 +1,101 @@
 import { Prisma } from '@prisma/client';
 
-// Every calculation in Ledger+ runs on integer PAISE, never on floating-point rupees.
-// 0.1 + 0.2 !== 0.3 in IEEE-754, and a partnership ledger that drifts by a paise per entry is
-// worse than useless - the two partners' figures would stop reconciling. Rupees exist only at
-// the JSON boundary (toRupees) and in the UI.
+// Every calculation in Ledger+ runs on integer PAISE held as BigInt, never on floating-point
+// rupees. Money enters the system only as a canonical decimal STRING, which is converted to paise
+// digit by digit - it never passes through Number(), parseFloat() or toFixed(), so there is no
+// point at which binary floating point can round it. Rupees as JS numbers exist only at the JSON
+// boundary, for display (toRupees).
+//
+// Supported currency precision: INR, two decimal places (paise). Supported magnitude per entry:
+// 0.01 to 999,999,999,999.99, the range of the Decimal(14,2) columns.
 
-export type Paise = number;
+export type Paise = bigint;
 
-export function toPaise(value: Prisma.Decimal | number | string): Paise {
-  // Decimal.toFixed(2) is exact (arbitrary precision); Number() on the resulting short string
-  // is lossless, unlike multiplying a float by 100.
-  const fixed =
-    value instanceof Prisma.Decimal ? value.toFixed(2) : Number(value || 0).toFixed(2);
-  return Math.round(Number(fixed) * 100);
+/// 999,999,999,999.99 - the largest value a Decimal(14,2) column holds.
+export const MAX_STORABLE_PAISE: Paise = 99_999_999_999_999n;
+
+export type MoneyParseFailure = 'type' | 'format' | 'precision' | 'zero' | 'range';
+
+export class MoneyParseError extends Error {
+  readonly reason: MoneyParseFailure;
+  constructor(reason: MoneyParseFailure, message: string) {
+    super(message);
+    this.reason = reason;
+  }
 }
 
+/// Integer part 1-12 digits with no leading zeros (or exactly "0"), then optionally a point and
+/// one or two digits. Nothing else: no sign, whitespace, exponent, separators, hex or "Infinity".
+const CANONICAL = /^(0|[1-9][0-9]{0,11})(?:\.([0-9]{1,2}))?$/;
+const TOO_PRECISE = /^(0|[1-9][0-9]*)\.[0-9]{3,}$/;
+const TOO_LARGE = /^[1-9][0-9]{12,}(?:\.[0-9]*)?$/;
+
+/// Parses a positive amount of money from its canonical decimal string. Rejects - never rounds,
+/// trims or coerces - anything else, including JSON numbers: by the time a JSON number reaches
+/// the server it has already been through binary floating point.
+export function parseAmountToPaise(input: unknown): Paise {
+  if (typeof input !== 'string') {
+    throw new MoneyParseError('type', 'Send the amount as a decimal string, for example "1250.50"');
+  }
+  if (TOO_PRECISE.test(input)) {
+    throw new MoneyParseError('precision', 'Amounts can have at most two decimal places (paise)');
+  }
+  if (TOO_LARGE.test(input)) {
+    throw new MoneyParseError('range', 'That amount is too large');
+  }
+  const match = CANONICAL.exec(input);
+  if (!match) {
+    throw new MoneyParseError('format', 'Enter an amount like 1250 or 1250.50');
+  }
+  const paise = BigInt(match[1]) * 100n + BigInt((match[2] ?? '').padEnd(2, '0'));
+  if (paise <= 0n) throw new MoneyParseError('zero', 'Enter an amount greater than zero');
+  if (paise > MAX_STORABLE_PAISE) throw new MoneyParseError('range', 'That amount is too large');
+  return paise;
+}
+
+/// Paise -> "1234.50", the exact string written to a Decimal(14,2) column.
+export function paiseToDecimalString(paise: Paise): string {
+  const negative = paise < 0n;
+  const abs = negative ? -paise : paise;
+  return `${negative ? '-' : ''}${abs / 100n}.${(abs % 100n).toString().padStart(2, '0')}`;
+}
+
+/// A Decimal(14,2) value read from the database -> paise, exactly. Decimal.toFixed(2) is
+/// arbitrary-precision decimal formatting, not floating point.
+export function toPaise(value: Prisma.Decimal | string): Paise {
+  const text = value instanceof Prisma.Decimal ? value.toFixed(2) : value;
+  const match = /^(-)?([0-9]+)(?:\.([0-9]{1,2}))?$/.exec(text);
+  if (!match) throw new Error(`Not a two-decimal money value: ${text}`);
+  const abs = BigInt(match[2]) * 100n + BigInt((match[3] ?? '').padEnd(2, '0'));
+  return match[1] ? -abs : abs;
+}
+
+/// For JSON display only. Exact for every value a money column can hold (|paise| < 2^53), which
+/// covers every stored figure; aggregates beyond that are still returned, rounded by the double.
 export function toRupees(paise: Paise): number {
-  return Math.round(paise) / 100;
+  return Number(paise) / 100;
 }
 
-/// Half-away-from-zero, the rounding people expect for money (Math.round() biases negatives
-/// toward zero: Math.round(-0.5) is -0, not -1).
-function roundHalfAwayFromZero(value: number): number {
-  return value < 0 ? -Math.round(-value) : Math.round(value);
+export function isStorable(paise: Paise): boolean {
+  return paise >= -MAX_STORABLE_PAISE && paise <= MAX_STORABLE_PAISE;
+}
+
+/// Integer division rounding half away from zero - the rounding people expect for money.
+export function divRoundHalfAwayFromZero(numerator: bigint, denominator: bigint): bigint {
+  if (denominator <= 0n) throw new Error('denominator must be positive');
+  const quotient = numerator / denominator; // truncates toward zero
+  const remainder = numerator % denominator;
+  const absRemainder = remainder < 0n ? -remainder : remainder;
+  if (2n * absRemainder >= denominator) return numerator < 0n ? quotient - 1n : quotient + 1n;
+  return quotient;
 }
 
 export interface TxnLike {
   ownerId: string;
   type: string;
-  amount: Prisma.Decimal | number;
+  amount: Prisma.Decimal | string;
+  /// A reversal cancels the entry it names, so it counts with the opposite sign.
+  reversalOfId?: string | null;
 }
 
 export interface PartnerRef {
@@ -55,74 +122,73 @@ export interface SettlementComputation {
   from: PartnerRef | null;
   to: PartnerRef | null;
   amount: Paise;
+  /// 0 or 1. A difference of an odd number of paise cannot be halved; the one indivisible paise
+  /// is what remains between the partners after the transfer. Reported, never hidden.
+  roundingResidual: Paise;
 }
+
+const abs = (value: bigint): bigint => (value < 0n ? -value : value);
 
 /// The whole financial model in one function.
 ///
 /// Each partner's `net` is what they personally took in minus what they personally paid out -
-/// in other words, how much of the partnership's money they are currently holding (a negative
-/// net means they are out of pocket). The profit is the sum of those nets, and every partner
-/// is entitled to an equal share of it, so:
+/// how much of the partnership's money they are currently holding. The profit is the sum of the
+/// nets, and every partner is entitled to an equal share of it, so:
 ///
 ///     shareBalance = (totalProfit / partnerCount) - net
 ///
-/// A partner holding MORE than their share has a negative balance and must pay the
-/// difference out; a partner holding less has a positive balance and receives it. Worth
-/// stating plainly because it is easy to get backwards: the partner who collected the cash is
-/// the one who owes money, not the one who is owed it. If Rahul receives Rs 500 and SP spends
-/// Rs 1,500 of his own, the partnership is Rs 1,000 down, each partner carries Rs 500 of that
-/// loss, and Rahul - despite being the only one who took money in - pays SP Rs 1,000.
+/// A partner holding MORE than their share has a negative balance and pays the difference out.
 ///
-/// For two partners the transfer reduces to |netA - netB| / 2. Computing it once, that way,
-/// rather than rounding each share balance independently, is what guarantees the two figures
-/// are exact mirrors and the payment leaves both partners square - splitting an odd number of
-/// paise otherwise strands a paise that shows up forever as a 1p imbalance on the dashboard.
-export function computeSettlement(
-  partners: PartnerRef[],
-  transactions: TxnLike[],
-): SettlementComputation {
+/// For two partners the transfer reduces to |netA - netB| / 2, computed once so the two share
+/// balances are exact mirrors (they always sum to zero). When |netA - netB| is odd the half-paise
+/// is rounded away from zero and reported as `roundingResidual`.
+export function computeSettlement(partners: PartnerRef[], transactions: TxnLike[]): SettlementComputation {
   const byPartner = new Map<string, { received: Paise; expense: Paise }>();
-  for (const partner of partners) byPartner.set(partner.userId, { received: 0, expense: 0 });
+  for (const partner of partners) byPartner.set(partner.userId, { received: 0n, expense: 0n });
 
   for (const txn of transactions) {
-    // A transaction whose owner is no longer a member still counts toward the business
-    // totals - dropping it would silently change the profit - so the bucket is created on
-    // demand rather than skipped.
+    // An entry whose owner is no longer a member still counts toward the business totals -
+    // dropping it would silently change the profit - so the bucket is created on demand.
     let bucket = byPartner.get(txn.ownerId);
     if (!bucket) {
-      bucket = { received: 0, expense: 0 };
+      bucket = { received: 0n, expense: 0n };
       byPartner.set(txn.ownerId, bucket);
     }
-    const amount = toPaise(txn.amount);
-    if (txn.type === 'received') bucket.received += amount;
-    else bucket.expense += amount;
+    const signed = txn.reversalOfId ? -toPaise(txn.amount) : toPaise(txn.amount);
+    if (txn.type === 'received') bucket.received += signed;
+    else bucket.expense += signed;
   }
 
   const totals: PartnerTotals[] = partners.map((partner) => {
-    const bucket = byPartner.get(partner.userId) ?? { received: 0, expense: 0 };
+    const bucket = byPartner.get(partner.userId) ?? { received: 0n, expense: 0n };
     return {
       ...partner,
       received: bucket.received,
       expense: bucket.expense,
       net: bucket.received - bucket.expense,
-      shareBalance: 0,
+      shareBalance: 0n,
     };
   });
 
-  const totalReceived = totals.reduce((sum, p) => sum + p.received, 0);
-  const totalExpense = totals.reduce((sum, p) => sum + p.expense, 0);
+  // Business totals include entries of owners who are no longer partners.
+  let totalReceived = 0n;
+  let totalExpense = 0n;
+  for (const bucket of byPartner.values()) {
+    totalReceived += bucket.received;
+    totalExpense += bucket.expense;
+  }
   const totalProfit = totalReceived - totalExpense;
-  const count = totals.length || 1;
-  const sharePerPartner = roundHalfAwayFromZero(totalProfit / count);
+  const count = BigInt(totals.length || 1);
+  const sharePerPartner = divRoundHalfAwayFromZero(totalProfit, count);
 
   if (totals.length === 2) {
     const [a, b] = totals;
-    const amount = roundHalfAwayFromZero(Math.abs(a.net - b.net) / 2);
+    const difference = a.net - b.net;
+    const amount = divRoundHalfAwayFromZero(abs(difference), 2n);
     // The higher net is the partner holding more than their share, so they are the payer.
-    const aPays = a.net > b.net;
+    const aPays = difference > 0n;
     a.shareBalance = aPays ? -amount : amount;
     b.shareBalance = -a.shareBalance;
-
     const payer = aPays ? a : b;
     const receiver = aPays ? b : a;
 
@@ -132,15 +198,15 @@ export function computeSettlement(
       totalExpense,
       totalProfit,
       sharePerPartner,
-      from: amount === 0 ? null : { userId: payer.userId, name: payer.name },
-      to: amount === 0 ? null : { userId: receiver.userId, name: receiver.name },
+      from: amount === 0n ? null : { userId: payer.userId, name: payer.name },
+      to: amount === 0n ? null : { userId: receiver.userId, name: receiver.name },
       amount,
+      roundingResidual: abs(abs(difference) - 2n * amount),
     };
   }
 
-  // One partner (a partnership waiting for its second member), or a hypothetical larger group.
-  // Balances still tell each partner where they stand; a single pay-this-person instruction
-  // only exists for the two-partner case Ledger+ is built around.
+  // One partner (waiting for the second), or a hypothetical larger group: balances still say
+  // where each partner stands; a single pay-this-person instruction only exists for two.
   for (const partner of totals) partner.shareBalance = sharePerPartner - partner.net;
   return {
     partners: totals,
@@ -150,6 +216,7 @@ export function computeSettlement(
     sharePerPartner,
     from: null,
     to: null,
-    amount: 0,
+    amount: 0n,
+    roundingResidual: 0n,
   };
 }

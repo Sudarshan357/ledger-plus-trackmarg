@@ -13,6 +13,7 @@ import {
 } from '../services/serializers.js';
 import { loadActiveSnapshot, loadPartners } from '../services/ledgerQueries.js';
 import { auth } from '../middleware/auth.js';
+import { exportOwnedRecords } from '../services/individualRecords.js';
 
 export const exportRouter = Router();
 
@@ -35,10 +36,12 @@ exportRouter.get('/', async (req, res, next) => {
     const sessionSeq = new Map(sessions.map((s) => [s.id, s.seq]));
 
     res.json({
-      group: serializeGroup(group),
+      group: serializeGroup(group, 'partnership'),
       partners: members.map(serializePartner),
       currentSession: serializeSession(active.session),
-      current: serializeSettlementComputation(active.computation),
+      current: serializeSettlementComputation(active.computation, auth(req).user.id),
+      // Only the caller's own private records - never their partner's.
+      individualRecords: await exportOwnedRecords(auth(req).user.id),
       sessions: sessions.map(serializeSession),
       settlements: settlements.map(serializeSettlement),
       transactions: allRows.map((row) => ({

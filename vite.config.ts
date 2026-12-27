@@ -25,10 +25,12 @@ export default defineConfig({
   },
   server: {
     host: true,
-    port: 5174,
+    // Overridable so a second dev instance (scripts/dev-local.ts) can run beside the usual one.
+    port: Number(process.env.LEDGER_WEB_PORT || 5174),
+    strictPort: !!process.env.LEDGER_WEB_PORT,
     proxy: {
       '/api': {
-        target: 'http://localhost:4000',
+        target: `http://localhost:${process.env.LEDGER_API_PORT || 4000}`,
         changeOrigin: true,
       },
     },

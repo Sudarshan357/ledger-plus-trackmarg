@@ -1,7 +1,8 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { formatDate, formatDateShort, formatDateTime } from './format';
-import type { ExportBundle } from './types';
+import type { ExportBundle, IndividualExportBundle } from './types';
+import { csvCell } from './csv';
 
 // jsPDF's built-in fonts are WinAnsi-encoded and have no glyph for the rupee sign, so a "₹"
 // written into a PDF comes out as a wrong character. Embedding a Unicode font to fix that
@@ -132,10 +133,10 @@ export function exportPdf(bundle: ExportBundle): void {
     body: bundle.transactions.map((t) => [
       formatDate(t.date),
       `#${String(t.sessionSeq ?? 0).padStart(3, '0')}`,
-      t.type === 'received' ? 'Received' : 'Expense',
+      `${t.type === 'received' ? 'Received' : 'Expense'}${t.isReversal ? ' (reversal)' : t.correctionOfId ? ' (correction)' : ''}`,
       t.category,
       t.ownerName,
-      `${t.type === 'received' ? '+' : '-'}${rs(t.amount)}`,
+      `${(t.type === 'received') !== Boolean(t.isReversal) ? '+' : '-'}${rs(t.amount)}`,
       t.notes,
     ]),
     theme: 'striped',
@@ -190,13 +191,169 @@ export function exportPdf(bundle: ExportBundle): void {
   doc.save(`${safeName(bundle.group.name)}-ledger-${bundle.generatedAt.slice(0, 10)}.pdf`);
 }
 
+// ── Individual records ────────────────────────────────────────────────────
+// A statement of what stands between one person and the people they keep records about.
+//
+// Kept separate from the partnership document rather than parameterised out of it, because they
+// answer different questions and share no sections: there is no profit to split here, no partner
+// to name, no settlement between account holders, and no group code to print in the header. What
+// they do share - the page furniture, the "Rs." convention, the download - is shared.
+
+function scopeLine(bundle: IndividualExportBundle): string {
+  const range = bundle.scope.allHistory
+    ? 'All history'
+    : `${bundle.scope.from ? formatDate(bundle.scope.from) : 'the beginning'} to ${
+        bundle.scope.to ? formatDate(bundle.scope.to) : 'today'
+      }`;
+  const who = bundle.scope.personId ? '1 person' : `${bundle.records.length} people`;
+  return `${who}  |  ${range}  |  Generated ${formatDateTime(bundle.generatedAt)}`;
+}
+
+export function exportIndividualPdf(bundle: IndividualExportBundle): void {
+  const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 40;
+  let y = 48;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(18);
+  doc.text('Personal records', margin, y);
+
+  y += 18;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  doc.setTextColor(110);
+  doc.text(`${bundle.owner.name}  |  ${scopeLine(bundle)}`, margin, y);
+
+  y += 22;
+  doc.setDrawColor(220);
+  doc.line(margin, y, pageWidth - margin, y);
+  y += 26;
+
+  for (const record of bundle.records) {
+    if (y > doc.internal.pageSize.getHeight() - 140) {
+      doc.addPage();
+      y = 48;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13);
+    doc.setTextColor(20);
+    doc.text(record.displayName, margin, y);
+    y += 15;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.setTextColor(110);
+    doc.text(record.verdict.summary.replace('₹', 'Rs. '), margin, y);
+    y += 16;
+
+    if (record.entries.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Date', 'Entry', 'Amount', 'Note', 'Status']],
+        body: record.entries.map((entry) => [
+          formatDate(entry.date),
+          entry.label,
+          rs(Number(entry.amountExact)),
+          entry.notes || '',
+          // Voided and corrected entries stay in the document, marked. An export that quietly
+          // dropped them would not be the history it claims to be.
+          entry.voided ? `Voided: ${entry.voidReason ?? ''}` : entry.replacesEntryId ? 'Correction' : '',
+        ]),
+        styles: { fontSize: 9, cellPadding: 4 },
+        headStyles: { fillColor: [245, 245, 245], textColor: 60 },
+      });
+      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 14;
+    } else {
+      doc.text('No entries in this range.', margin, y);
+      y += 16;
+    }
+
+    const closed = record.sessions.filter((session) => session.status === 'closed');
+    if (closed.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Session', 'Closed', 'Result', 'Settled']],
+        body: closed.map((session) => [
+          `#${session.seq}`,
+          session.closedAt ? formatDateShort(session.closedAt) : '',
+          (session.result ?? '').replace('₹', 'Rs. '),
+          session.settled ? 'Yes' : 'No',
+        ]),
+        styles: { fontSize: 9, cellPadding: 4 },
+        headStyles: { fillColor: [245, 245, 245], textColor: 60 },
+      });
+      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 20;
+    } else {
+      y += 6;
+    }
+  }
+
+  if (bundle.records.length === 0) {
+    doc.setTextColor(110);
+    doc.text('No records to export.', margin, y);
+  }
+
+  const pages = doc.getNumberOfPages();
+  for (let page = 1; page <= pages; page++) {
+    doc.setPage(page);
+    doc.setFontSize(8);
+    doc.setTextColor(150);
+    doc.text(`Page ${page} of ${pages}`, margin, doc.internal.pageSize.getHeight() - 22);
+  }
+
+  const who = bundle.records.length === 1 ? safeName(bundle.records[0].displayName) : 'all';
+  doc.save(`personal-records-${who}-${bundle.generatedAt.slice(0, 10)}.pdf`);
+}
+
+export function exportIndividualCsv(bundle: IndividualExportBundle): void {
+  const header = ['Person', 'Entry ID', 'Date', 'Entry', 'Kind', 'Amount', 'Note', 'Category', 'Session', 'Status'];
+  const seqById = new Map<string, number>();
+  for (const record of bundle.records) {
+    for (const session of record.sessions) seqById.set(session.id, session.seq);
+  }
+
+  const rows = bundle.records.flatMap((record) =>
+    record.entries.map((entry) => [
+      record.displayName,
+      entry.id,
+      entry.date,
+      entry.label,
+      entry.kind,
+      // Signed by what it does to the balance, and 0 for a voided entry, which no longer counts -
+      // so a SUM over the column is what these entries come to, not the turnover. Exact, from the
+      // decimal string, and unformatted, so a spreadsheet keeps it numeric.
+      entry.voided ? '0.00' : signedExact(entry.amountExact, entry.effect < 0),
+      entry.notes,
+      entry.category,
+      seqById.get(entry.sessionId) ?? '',
+      entry.voided ? `voided: ${entry.voidReason ?? ''}` : entry.replacesEntryId ? 'correction' : 'live',
+    ]),
+  );
+
+  const csv = [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');
+  const blob = new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8;' });
+  const who = bundle.records.length === 1 ? safeName(bundle.records[0].displayName) : 'all';
+  download(blob, `personal-records-${who}-${bundle.generatedAt.slice(0, 10)}.csv`);
+}
+
 // ── CSV ───────────────────────────────────────────────────────────────────
 
-/// RFC 4180 quoting: wrap every field and double any embedded quote. Notes routinely contain
-/// commas and the occasional quotation mark, and an unescaped one silently shifts every
-/// column after it.
-function csvCell(value: unknown): string {
-  return `"${String(value ?? '').replace(/"/g, '""')}"`;
+/// "1500.00" -> "-1500.00" when negative. String-only, so no amount passes through a float.
+function signedExact(exact: string, negative: boolean): string {
+  const abs = exact.startsWith('-') ? exact.slice(1) : exact;
+  return negative && !/^0(\.0+)?$/.test(abs) ? `-${abs}` : abs;
+}
+
+/// What a partnership entry is, beyond its type: a reversal cancels an earlier entry and counts the
+/// other way; a correction replaces one.
+function lineageOf(t: { isReversal?: boolean; reversalOfId?: string | null; correctionOfId?: string | null; reason?: string | null }): string {
+  if (t.isReversal) return `Reversal of ${t.reversalOfId}${t.reason ? ` - ${t.reason}` : ''}`;
+  if (t.correctionOfId) return `Correction of ${t.correctionOfId}${t.reason ? ` - ${t.reason}` : ''}`;
+  return '';
 }
 
 export function exportCsv(bundle: ExportBundle): void {
@@ -211,6 +368,7 @@ export function exportCsv(bundle: ExportBundle): void {
     'Created At',
     'Session ID',
     'Session No',
+    'Status',
   ];
 
   const rows = bundle.transactions.map((t) => [
@@ -218,14 +376,16 @@ export function exportCsv(bundle: ExportBundle): void {
     t.date,
     t.type,
     t.category,
-    // Unformatted so the column stays numeric in a spreadsheet; signed so a SUM over it is
-    // the actual profit rather than the turnover.
-    (t.type === 'received' ? t.amount : -t.amount).toFixed(2),
+    // Unformatted so the column stays numeric in a spreadsheet; signed so a SUM over it is the
+    // actual net rather than the turnover - and a reversal counts the opposite way to its type,
+    // which is what it does in every total (it used to be signed by type alone, audit M-11).
+    signedExact(t.amountExact, (t.type === 'received') === Boolean(t.isReversal)),
     t.ownerName,
     t.notes,
     t.createdAt,
     t.sessionId,
     t.sessionSeq ?? '',
+    lineageOf(t),
   ]);
 
   const csv = [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');

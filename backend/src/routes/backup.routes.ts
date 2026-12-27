@@ -1,12 +1,11 @@
 import { Router } from 'express';
-import { Prisma } from '@prisma/client';
-import { transaction, prisma } from '../db/prisma.js';
+import type { Prisma } from '@prisma/client';
 import * as transactionsRepo from '../db/repositories/transactions.repository.js';
 import * as ledgerSessionsRepo from '../db/repositories/ledgerSessions.repository.js';
 import * as settlementsRepo from '../db/repositories/settlements.repository.js';
 import * as membersRepo from '../db/repositories/members.repository.js';
 import * as auditLogsRepo from '../db/repositories/auditLogs.repository.js';
-import { isValidCategory, type TransactionType } from '../services/categories.js';
+import { lockActiveSession } from '../db/ledgerLocks.js';
 import {
   serializeGroup,
   serializePartner,
@@ -15,23 +14,25 @@ import {
   serializeTransaction,
 } from '../services/serializers.js';
 import { loadPartners } from '../services/ledgerQueries.js';
+import { runIdempotent, sendOutcome } from '../services/idempotency.js';
+import { parseAmount, parseCategory, parseDate, parseNotes, parseType } from '../services/validation.js';
 import { HttpError } from '../middleware/errorHandler.js';
 import { auth } from '../middleware/auth.js';
+import { exportOwnedRecords } from '../services/individualRecords.js';
 import { actorOf, broadcast } from '../services/sse.js';
 
 export const backupRouter = Router();
 
-// Backup and restore, following the same contract the Trackmarg transport app uses: a backup
-// is a JSON file the user keeps, and a restore is strictly ADDITIVE. Nothing is deleted,
-// nothing is overwritten, and a file can be loaded into a different partnership than the one
-// it came from. For a two-person ledger a "restore" that wiped and replaced would be a way to
-// destroy the other partner's records, which is the opposite of what this app is for.
+// Backup and restore. A restore is strictly ADDITIVE: nothing is deleted or overwritten, and
+// every restored entry lands in the OPEN session - never in a settled one - so a restore cannot
+// alter a settlement both partners agreed to. It goes through exactly the controls an ordinary
+// entry does: the same validation, the same session lock, the same database trigger, and the
+// restored entries are part of what the other partner approves when the session is closed.
 
 const FORMAT = 'ledger-plus-backup';
 const VERSION = 1;
 
-/// Guardrail on a single import. Large enough for years of a small workshop's books, small
-/// enough that a malformed or hostile file cannot tie up the database.
+/// Guardrail on a single import.
 const MAX_ENTRIES = 5000;
 
 // ── BACKUP ──────────────────────────────────────────────────────────────────
@@ -51,12 +52,16 @@ backupRouter.get('/', async (req, res, next) => {
       format: FORMAT,
       version: VERSION,
       generatedAt: new Date().toISOString(),
-      group: serializeGroup(group),
+      group: serializeGroup(group, 'partnership'),
       partners: members.map(serializePartner),
       sessions: sessions.map(serializeSession),
       settlements: settlements.map(serializeSettlement),
+      // The requesting partner's own private records only. Not restorable (see restore below).
+      individualRecords: await exportOwnedRecords(auth(req).user.id),
       transactions: rows.map((row) => ({
         ...serializeTransaction(row, names),
+        // Restores send amounts back as exact strings, never as the display number.
+        amount: row.amount.toFixed(2),
         sessionSeq: seqOf.get(row.sessionId) ?? null,
       })),
     });
@@ -65,136 +70,199 @@ backupRouter.get('/', async (req, res, next) => {
   }
 });
 
-interface IncomingEntry {
-  id?: unknown;
-  type?: unknown;
-  category?: unknown;
-  amount?: unknown;
-  date?: unknown;
-  notes?: unknown;
-  ownerId?: unknown;
-  ownerName?: unknown;
+interface PreparedEntry {
+  sourceId: string;
+  ownerId: string;
+  ownerName: string;
+  type: 'received' | 'expense';
+  category: string;
+  amount: string;
+  date: Date;
+  notes: string;
+}
+
+/// Validates one file entry with the same rules as a live request. A bad entry is rejected with
+/// its id reported back - never coerced, rounded or truncated into something it was not.
+function prepare(entry: unknown): PreparedEntry | { rejected: string } {
+  const e = (entry ?? {}) as Record<string, unknown>;
+  const sourceId = typeof e.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(e.id) ? e.id : '';
+  if (!sourceId) return { rejected: 'an entry with no valid id' };
+  // A reversal or a correction only means something next to the entry it refers to. Imported on
+  // its own it is a plain positive entry - a reversal would ADD its amount instead of cancelling
+  // it. Refused, and reported, rather than restored with its meaning inverted.
+  if (e.reversalOfId || e.correctionOfId || e.isReversal) {
+    return { rejected: `${sourceId} (part of a correction, which cannot be restored)` };
+  }
+  try {
+    const type = parseType(e.type);
+    return {
+      sourceId,
+      type,
+      category: parseCategory(type, e.category),
+      // Backups written before amounts were exported as strings carry numbers; String() of a JSON
+      // number is its shortest round-trip form, which the strict parser then accepts only if it
+      // is a canonical amount with at most two decimals.
+      amount: parseAmount(typeof e.amount === 'number' ? String(e.amount) : e.amount).decimal,
+      date: parseDate(e.date),
+      notes: parseNotes(e.notes),
+      ownerId: typeof e.ownerId === 'string' ? e.ownerId : '',
+      ownerName: typeof e.ownerName === 'string' ? e.ownerName : '',
+    };
+  } catch {
+    return { rejected: sourceId };
+  }
 }
 
 // ── RESTORE ─────────────────────────────────────────────────────────────────
+// OFF unless LEDGER_ENABLE_RESTORE=1. Restoring was shown (audit 2026-10-06, H-4/H-5) to double a
+// partnership's books when its own backup was restored into it, and to turn every reversal into a
+// positive entry - because the file format carries neither its native identity nor its correction
+// lineage in a form restore could use. Until the archive format is redesigned (versioned, signed,
+// lineage-preserving, dry-run first), a restore cannot be trusted with real books. Backups
+// themselves are unaffected and remain complete.
+//
+// Even when deliberately enabled, the three failure modes found are refused outright below.
+export function restoreEnabled(): boolean {
+  return process.env.LEDGER_ENABLE_RESTORE === '1';
+}
+
 backupRouter.post('/restore', async (req, res, next) => {
   try {
-    const { user, groupId, groupCode } = auth(req);
+    const { user, groupId } = auth(req);
     const body = req.body ?? {};
 
-    if (body.format !== FORMAT) {
-      throw new HttpError(400, 'That does not look like a Ledger+ backup file.');
+    if (!restoreEnabled()) {
+      throw new HttpError(
+        410,
+        'Restoring from a backup is switched off while it is rebuilt. Your backup files are still complete and valid.',
+        'RESTORE_DISABLED',
+      );
     }
-    const entries: IncomingEntry[] = Array.isArray(body.transactions) ? body.transactions : [];
-    if (entries.length === 0) throw new HttpError(400, 'This backup has no entries to restore.');
-    if (entries.length > MAX_ENTRIES) {
-      throw new HttpError(400, `A backup can restore at most ${MAX_ENTRIES} entries at a time.`);
+    if (body.format !== FORMAT) throw new HttpError(400, 'That does not look like a Ledger+ backup file.', 'INVALID_BACKUP');
+    // A partnership's own backup restored into itself re-adds every entry it already has.
+    if (typeof body.group?.id === 'string' && body.group.id === groupId) {
+      throw new HttpError(409, 'This backup is of this same partnership - its entries are already here.', 'SAME_GROUP_RESTORE');
+    }
+    if (!Array.isArray(body.transactions)) throw new HttpError(400, 'This backup has no entries to restore.', 'INVALID_BACKUP');
+    if (body.transactions.length === 0) throw new HttpError(400, 'This backup has no entries to restore.', 'INVALID_BACKUP');
+    if (body.transactions.length > MAX_ENTRIES) {
+      throw new HttpError(400, `A backup can restore at most ${MAX_ENTRIES} entries at a time.`, 'BACKUP_TOO_LARGE');
     }
 
-    const members = await membersRepo.listByGroup(groupId);
-    const memberIds = new Set(members.map((m) => m.userId));
-    const byName = new Map(members.map((m) => [m.user.name.trim().toLowerCase(), m.userId]));
+    const rejected: string[] = [];
+    const candidates: PreparedEntry[] = [];
+    const seenInFile = new Set<string>();
+    // An entry that a correction in this file reversed or replaced is only half a story without
+    // that correction - restored alone, the figure the correction removed would come back.
+    const correctedInFile = new Set<string>();
+    for (const raw of body.transactions as unknown[]) {
+      const e = (raw ?? {}) as Record<string, unknown>;
+      for (const ref of [e.reversalOfId, e.correctionOfId]) if (typeof ref === 'string') correctedInFile.add(ref);
+    }
+    for (const raw of body.transactions as unknown[]) {
+      const prepared = prepare(raw);
+      if ('rejected' in prepared) {
+        rejected.push(prepared.rejected);
+      } else if (correctedInFile.has(prepared.sourceId)) {
+        rejected.push(`${prepared.sourceId} (later corrected, which cannot be restored)`);
+      } else if (seenInFile.has(prepared.sourceId)) {
+        rejected.push(`${prepared.sourceId} (duplicated in file)`);
+      } else {
+        seenInFile.add(prepared.sourceId);
+        candidates.push(prepared);
+      }
+    }
 
-    // Everything lands in the live session. A restored entry has to belong somewhere that
-    // still accepts entries, and dropping rows into a settled session would silently
-    // contradict a settlement both partners already agreed to.
-    const session = await ledgerSessionsRepo.ensureActive(groupId);
+    const outcome = await runIdempotent(
+      req,
+      { groupId, actorId: user.id },
+      { operation: 'backup.restore', required: true },
+      async (tx) => {
+        // The same gate as an ordinary entry: a restore cannot land in a session that is closing.
+        const session = await lockActiveSession(tx, groupId);
 
-    // Already present, by the id they carried in the file - this is what makes restoring the
-    // same backup twice a no-op.
-    const existing = new Set(
-      (
-        await prisma.ledgerTransaction.findMany({
-          where: { groupId, sourceId: { not: null } },
-          select: { sourceId: true },
-        })
-      ).map((r) => r.sourceId as string),
+        const members = await membersRepo.listByGroup(groupId, tx);
+        const memberIds = new Set(members.map((m) => m.userId));
+        const byName = new Map(members.map((m) => [m.user.name.trim().toLowerCase(), m.userId]));
+
+        // Already present, by the id they carried in the file: restoring the same backup twice is
+        // a no-op. The unique (groupId, sourceId) index backs this up.
+        // ...and so is an entry whose id is one this group's books already hold natively.
+        const ids = candidates.map((c) => c.sourceId);
+        const [restoredBefore, native] = await Promise.all([
+          tx.ledgerTransaction.findMany({ where: { groupId, sourceId: { in: ids } }, select: { sourceId: true } }),
+          tx.ledgerTransaction.findMany({ where: { groupId, id: { in: ids } }, select: { id: true } }),
+        ]);
+        const existing = new Set([...restoredBefore.map((r) => r.sourceId as string), ...native.map((r) => r.id)]);
+
+        let skipped = 0;
+        let reassigned = 0;
+        const rows: Prisma.LedgerTransactionCreateManyInput[] = [];
+        for (const c of candidates) {
+          if (existing.has(c.sourceId)) {
+            skipped += 1;
+            continue;
+          }
+          // Owner resolution: the same partner id, then a partner of the same name, then the
+          // person restoring. Never a stranger's id from the file.
+          let ownerId = c.ownerId;
+          if (!memberIds.has(ownerId)) {
+            ownerId = byName.get(c.ownerName.trim().toLowerCase()) ?? user.id;
+            reassigned += 1;
+          }
+          rows.push({
+            groupId,
+            sessionId: session.id,
+            sourceId: c.sourceId,
+            ownerId,
+            createdById: user.id,
+            type: c.type,
+            category: c.category,
+            amount: c.amount,
+            date: c.date,
+            notes: c.notes,
+          });
+        }
+
+        const created = rows.length > 0 ? (await tx.ledgerTransaction.createMany({ data: rows, skipDuplicates: true })).count : 0;
+        skipped += rows.length - created;
+
+        const result = {
+          imported: created,
+          skipped,
+          reassigned,
+          rejected: rejected.length,
+          rejectedIds: rejected.slice(0, 50),
+          // Individual records in a backup file are for the owner's safekeeping and are not
+          // restored: restoring them would need owner and person mapping that a file cannot prove.
+          individualRecordsNotRestored: Array.isArray(body.individualRecords) ? body.individualRecords.length : 0,
+        };
+        if (created > 0 || rejected.length > 0) {
+          await auditLogsRepo.create(
+            {
+              groupId,
+              sessionId: session.id,
+              userId: user.id,
+              userName: user.name,
+              action: 'data.restored',
+              entityId: session.id,
+              details: {
+                ...result,
+                sourceGroupCode: typeof body.group?.code === 'string' ? body.group.code : null,
+                backupGeneratedAt: typeof body.generatedAt === 'string' ? body.generatedAt : null,
+              },
+            },
+            tx,
+          );
+        }
+        return { status: 200, body: result };
+      },
     );
 
-    let imported = 0;
-    let skipped = 0;
-    let reassigned = 0;
-    const rejected: string[] = [];
-
-    const prepared: Prisma.LedgerTransactionCreateManyInput[] = [];
-
-    for (const entry of entries) {
-      const sourceId = String(entry.id ?? '');
-      if (!sourceId) {
-        rejected.push('an entry with no id');
-        continue;
-      }
-      if (existing.has(sourceId)) {
-        skipped += 1;
-        continue;
-      }
-
-      const type = entry.type === 'received' || entry.type === 'expense' ? (entry.type as TransactionType) : null;
-      const category = String(entry.category ?? '').trim();
-      const amount = Number(entry.amount);
-      const date = String(entry.date ?? '');
-
-      if (!type || !isValidCategory(type, category) || !Number.isFinite(amount) || amount <= 0
-          || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-        rejected.push(sourceId);
-        continue;
-      }
-
-      // Owner resolution, in order: the same partner id, then a partner of the same name (so a
-      // backup restored into a rebuilt partnership still lands on the right person), then the
-      // person doing the restore. Never a stranger's id from the file.
-      let ownerId = String(entry.ownerId ?? '');
-      if (!memberIds.has(ownerId)) {
-        const named = byName.get(String(entry.ownerName ?? '').trim().toLowerCase());
-        ownerId = named ?? user.id;
-        reassigned += 1;
-      }
-
-      prepared.push({
-        groupId,
-        sessionId: session.id,
-        sourceId,
-        ownerId,
-        createdById: user.id,
-        type,
-        category,
-        amount: amount.toFixed(2),
-        date: new Date(`${date}T00:00:00.000Z`),
-        notes: String(entry.notes ?? '').slice(0, 500),
-      });
-      existing.add(sourceId);
-      imported += 1;
+    sendOutcome(res, outcome);
+    if (!outcome.replayed && (outcome.body as { imported: number }).imported > 0) {
+      broadcast(groupId, 'ledger-changed', { reason: 'restored', actor: actorOf(req) });
     }
-
-    if (prepared.length === 0) {
-      return res.json({ imported: 0, skipped, reassigned, rejected: rejected.length });
-    }
-
-    await transaction(async (tx) => {
-      // skipDuplicates covers the race where the other partner restores the same file at the
-      // same moment; the unique (groupId, sourceId) index is the real guarantee.
-      await tx.ledgerTransaction.createMany({ data: prepared, skipDuplicates: true });
-      await auditLogsRepo.create(
-        {
-          groupId,
-          sessionId: session.id,
-          userId: user.id,
-          userName: user.name,
-          action: 'data.restored',
-          entityId: session.id,
-          details: {
-            imported, skipped, reassigned,
-            rejected: rejected.length,
-            sourceGroupCode: (body.group as { code?: string } | undefined)?.code ?? null,
-            backupGeneratedAt: String(body.generatedAt ?? ''),
-          },
-        },
-        tx,
-      );
-    });
-
-    broadcast(groupCode, 'ledger-changed', { reason: 'restored', actor: actorOf(req) });
-    res.json({ imported, skipped, reassigned, rejected: rejected.length });
   } catch (err) {
     next(err);
   }

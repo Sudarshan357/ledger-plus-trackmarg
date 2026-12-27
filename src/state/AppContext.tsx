@@ -14,6 +14,7 @@ import {
   CLIENT_ID,
   eventsUrl,
   getToken,
+  setReauthHandler,
   setToken,
   takeUnlockGrant,
 } from '../api/client';
@@ -26,6 +27,7 @@ import {
   tryOfflineUnlock,
 } from '../lib/offline';
 import type { Me, Overview, PendingApproval, Transaction, TxnType } from '../lib/types';
+import { cacheClearForUser } from '../lib/offlineDb';
 
 /// What GET /bootstrap returns: everything the app renders, in one request.
 interface Bootstrap extends Me {
@@ -34,20 +36,36 @@ interface Bootstrap extends Me {
   pendingApproval: PendingApproval | null;
 }
 
-interface RegisterInput {
+/// Signing up: the account's details and the PIN it will sign in with.
+export interface RegisterInput {
   mode: 'create' | 'join';
+  ledgerMode: 'individual' | 'partnership';
   name: string;
   phone: string;
+  inviteToken?: string;
+  businessName?: string;
   pin: string;
   confirmPin: string;
-  groupCode?: string;
-  businessName?: string;
+}
+
+/// Signing in: phone number and PIN. When they open more than one account the server answers
+/// GROUP_CODE_REQUIRED with the accounts, and the sign-in is sent again naming one (`accountId`).
+export interface SignInInput {
+  phone: string;
+  pin: string;
+  accountId?: string;
+}
+
+/// What every sign-in returns.
+interface SignedIn {
+  token: string;
 }
 
 interface NewTransaction {
   type: TxnType;
   category: string;
-  amount: number;
+  /// Canonical decimal string, e.g. "1250.50". Never a JS number: see api/client.ts.
+  amount: string;
   date: string;
   notes: string;
   /// Whose entry it is. The server validates this is a partner in the group; who actually
@@ -58,7 +76,7 @@ interface NewTransaction {
 interface TransactionEdit {
   type: TxnType;
   category: string;
-  amount: number;
+  amount: string;
   date: string;
   notes: string;
 }
@@ -73,15 +91,16 @@ interface AppState {
   pendingApproval: PendingApproval | null;
   loading: boolean;
   error: string | null;
-  /// Showing cached figures because the server could not be reached. Read-only: saving is
-  /// refused while this is true, because the ledger has two authors and a queued write would
-  /// be replayed against a state that had moved on.
+  /// Showing cached figures because the server could not be reached. Read-only.
   offline: boolean;
   /// When the cached figures were last read from the server. Null when they are live.
   lastSyncedAt: number | null;
+  /// Counts 'individual-changed' events from this user's own live stream.
+  individualEventCount: number;
 
   register: (input: RegisterInput) => Promise<void>;
-  login: (input: { groupCode: string; phone: string; pin: string }) => Promise<void>;
+  /// Phone number + PIN.
+  signIn: (input: SignInInput) => Promise<void>;
   unlock: (pin: string) => Promise<void>;
   lock: () => void;
   logout: () => Promise<void>;
@@ -89,23 +108,37 @@ interface AppState {
   refresh: () => Promise<void>;
   /// Re-checks whether support has lifted a freeze. Safe to call repeatedly.
   retryFrozen: () => Promise<void>;
-  addTransaction: (input: NewTransaction) => Promise<void>;
+  /// `idempotencyKey` identifies this one save: retrying the same save must reuse it.
+  addTransaction: (input: NewTransaction, idempotencyKey: string) => Promise<void>;
   /// Resolves to `applied: false` when the entry is more than 10 minutes old and there is a
   /// partner to ask - the change is then a pending approval, not yet written to the entry.
-  updateTransaction: (id: string, input: TransactionEdit) => Promise<{ applied: boolean }>;
-  deleteTransaction: (id: string) => Promise<void>;
+  updateTransaction: (id: string, input: TransactionEdit, idempotencyKey: string) => Promise<{ applied: boolean }>;
+  /// Same rule as editing: an old entry's deletion becomes a request to the other partner.
+  deleteTransaction: (id: string, idempotencyKey: string) => Promise<{ applied: boolean }>;
 }
 
 /// How long to wait for the SSE `connected` handshake before deciding the stream is being
-/// buffered by something in between. Generous enough for a slow mobile handshake, short
-/// enough that a partner is not staring at stale figures.
+/// buffered by something in between.
 const SSE_HANDSHAKE_TIMEOUT_MS = 6000;
 
-/// Poll cadence once SSE has been ruled out. A refresh is one request of roughly a second,
-/// so this is cheap while still feeling live for two people sharing a ledger.
+/// Poll cadence once SSE has been ruled out.
 const POLL_INTERVAL_MS = 10000;
 
+/// Consecutive stream failures tolerated before settling on polling.
+const SSE_MAX_RECONNECTS = 5;
+
 const AppContext = createContext<AppState | null>(null);
+
+/// Everything this device holds about the account that was signed in: the session snapshot and PIN
+/// verifier, and the cached views of its private records (people, phone numbers, entries), which
+/// used to outlive sign-out (audit F8). The outbox is kept on purpose - it belongs to that account,
+/// syncs when the same person signs back in, and is never sent under anyone else's sign-in
+/// (see SyncEngineOptions.getAuthKey).
+function forgetDevice(): void {
+  const previous = loadSnapshot<{ user: { id: string } }>()?.data.user.id;
+  if (previous) void cacheClearForUser(previous);
+  clearOfflineData();
+}
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AppState['status']>('booting');
@@ -117,27 +150,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [offline, setOffline] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [individualEventCount, setIndividualEventCount] = useState(0);
 
-  // Guards against a slow response from a previous session landing after a newer one and
-  // repainting the screen with stale figures.
+  // Guards against a slow response from a previous session landing after a newer one.
   const requestSeq = useRef(0);
 
-  // `silent` skips the loading flag: used for the reconcile after a save, which happens
-  // behind a screen the user is already looking at and should not flicker.
   const loadAll = useCallback(async (silent = false): Promise<boolean> => {
     const seq = ++requestSeq.current;
     if (!silent) setLoading(true);
     try {
-      // One request. This used to be three (/account/me + /transactions/overview +
-      // /transactions), which each re-authenticated and re-read the same partners and session
-      // against a database in another region - about two seconds of latency to answer one
-      // question. See backend/src/routes/bootstrap.routes.ts.
       const data = await api<Bootstrap>('/bootstrap');
       if (seq !== requestSeq.current) return false;
       setMe({
         user: data.user,
         group: data.group,
         role: data.role,
+        // Which product this account is. Comes from the server on every refresh, so it cannot
+        // drift from what the account actually is.
+        mode: data.mode,
         partners: data.partners,
         session: data.session,
       });
@@ -145,25 +175,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setTransactions(data.transactions);
       setPendingApproval(data.pendingApproval);
       setError(null);
-      // Back on live data, whatever we were showing before.
       setOffline(false);
       setLastSyncedAt(null);
-      // Kept for the next launch without a network. Written here rather than at any single
-      // call site so it covers every path that refreshes - unlock, resume, SSE, polling.
       saveSnapshot(data.user.id, data);
       return true;
     } catch (err) {
       if (seq !== requestSeq.current) return false;
       if (err instanceof ApiError && err.status === 401) {
         setToken(null);
-        // The session is gone, so the cache behind it must go too: it belongs to a partner
-        // who is no longer signed in on this device.
-        clearOfflineData();
+        // The session is gone, so the cache behind it must go too.
+        forgetDevice();
         setStatus('signed-out');
         return false;
       }
-      // status 0 is a network-level failure, not a server that said no. If there are cached
-      // figures, showing them beats showing nothing - as long as it is labelled.
+      // status 0 is a network-level failure. If there are cached figures, show them, labelled.
       if (err instanceof ApiError && err.status === 0) {
         const snap = loadSnapshot<Bootstrap>();
         if (snap) {
@@ -172,6 +197,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             user: data.user,
             group: data.group,
             role: data.role,
+            mode: data.mode,
             partners: data.partners,
             session: data.session,
           });
@@ -184,8 +210,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return true;
         }
       }
-      // Frozen is a state the app sits in, not a message to show over a half-loaded screen.
-      // Everything already loaded is dropped, the same as locking.
       if (err instanceof ApiError && err.code === 'ACCOUNT_FROZEN') {
         setMe(null);
         setOverview(null);
@@ -201,21 +225,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // On every launch a stored token means "locked", never "straight in". Section 2 of the
-  // brief is explicit about it, and it is the right default for an app holding two people's
-  // money: the token proves the device was enrolled, the PIN proves who is holding it now.
-  //
-  // The single exception is the support console handing over an impersonation token: support
-  // does not know the client's PIN, so it leaves a one-shot grant that skips the lock exactly
-  // once. Consuming it here means the very next reload locks again like any other launch.
+  // On every launch a stored token means "locked", never "straight in". The single exception is
+  // the support console's one-shot grant (whose session is read-only on the server anyway).
   useEffect(() => {
     if (!getToken()) {
       setStatus('signed-out');
       return;
     }
     if (takeUnlockGrant()) {
-      // If the token turns out to be dead, loadAll clears it and flips to signed-out - so
-      // only claim 'ready' if it survived.
       void loadAll().then((ok) => {
         if (ok) setStatus('ready');
       });
@@ -226,28 +243,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Live sync, with a fallback.
   //
-  // The happy path is server-sent events: the other partner saves something and this device
-  // is pushed the change immediately. But an SSE stream only works if every hop between here
-  // and the server forwards bytes as they are written, and plenty do not - Cloudflare quick
-  // tunnels accept the connection and then buffer the body indefinitely (measured: nothing at
-  // all after 8s, versus first byte at 0ms direct). A naive client cannot tell that apart from
-  // "nothing has happened yet", so it would show stale figures forever and look like the app
-  // simply stopped syncing.
-  //
-  // So the stream has to prove itself: if the `connected` handshake does not arrive promptly,
-  // the stream is being buffered somewhere and we drop to polling instead. Slower, but it
-  // always works, and the user never sees a ledger that quietly stopped updating.
+  // The stream is opened with a short-lived, single-use ticket. EventSource's own automatic
+  // reconnect would reuse a spent ticket, so on any error the stream is closed and reopened here
+  // with a fresh one, backing off; after repeated failures - or if the `connected` handshake never
+  // arrives because something is buffering the stream - it falls back to polling.
   useEffect(() => {
     if (status !== 'ready') return;
-    const url = eventsUrl();
-    if (!url) return;
 
-    const source = new EventSource(url);
+    let cancelled = false;
+    let source: EventSource | null = null;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let handshake: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
 
-    // Every mutation broadcasts to the whole group, including back to the tab that caused it.
-    // That tab has already applied the change, so reacting to its own echo just means doing
-    // the same full reload twice.
     const onChange = (event: MessageEvent) => {
       try {
         if ((JSON.parse(event.data) as { actor?: string }).actor === CLIENT_ID) return;
@@ -257,46 +266,77 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void loadAll(true);
     };
 
-    const fallBackToPolling = () => {
-      if (pollTimer) return;
-      source.close();
+    const startPolling = () => {
+      if (pollTimer || cancelled) return;
+      source?.close();
       pollTimer = setInterval(() => {
-        // Only while the user is looking at it. A backgrounded tab polling every few seconds
-        // is just battery and mobile data; the visibilitychange handler below re-syncs the
-        // moment they come back anyway.
         if (document.visibilityState === 'visible') void loadAll(true);
       }, POLL_INTERVAL_MS);
     };
 
-    const handshake = setTimeout(fallBackToPolling, SSE_HANDSHAKE_TIMEOUT_MS);
-    const onConnected = () => clearTimeout(handshake);
+    const scheduleReconnect = () => {
+      if (cancelled || pollTimer) return;
+      failures += 1;
+      if (failures > SSE_MAX_RECONNECTS) {
+        startPolling();
+        return;
+      }
+      retryTimer = setTimeout(() => void connect(), Math.min(30_000, 1000 * 2 ** failures));
+    };
 
-    const onFrozen = () => setStatus('frozen');
-    const onUnfrozen = () => void loadAll(true);
+    const connect = async () => {
+      if (cancelled) return;
+      let url: string | null;
+      try {
+        url = await eventsUrl();
+      } catch (err) {
+        // A dead session is loadAll's business (it signs out); anything else is worth retrying.
+        if (err instanceof ApiError && err.status === 401) {
+          void loadAll(true);
+          return;
+        }
+        scheduleReconnect();
+        return;
+      }
+      if (!url || cancelled) return;
 
-    source.addEventListener('connected', onConnected);
-    source.addEventListener('account-frozen', onFrozen);
-    source.addEventListener('account-unfrozen', onUnfrozen);
-    source.addEventListener('ledger-changed', onChange);
-    source.addEventListener('session-changed', onChange);
-    source.addEventListener('partner-joined', onChange);
+      const stream = new EventSource(url);
+      source = stream;
+      handshake = setTimeout(startPolling, SSE_HANDSHAKE_TIMEOUT_MS);
+
+      stream.addEventListener('connected', () => {
+        clearTimeout(handshake);
+        failures = 0;
+      });
+      stream.addEventListener('account-frozen', () => setStatus('frozen'));
+      stream.addEventListener('account-unfrozen', () => void loadAll(true));
+      stream.addEventListener('ledger-changed', onChange);
+      stream.addEventListener('session-changed', onChange);
+      stream.addEventListener('partner-joined', onChange);
+      stream.addEventListener('individual-changed', () => setIndividualEventCount((n) => n + 1));
+      // The server ends the stream when the session behind it is revoked.
+      stream.addEventListener('session-ended', () => void loadAll(true));
+      stream.onerror = () => {
+        stream.close();
+        clearTimeout(handshake);
+        // A partner's change may have been missed while disconnected.
+        void loadAll(true);
+        scheduleReconnect();
+      };
+    };
+
+    void connect();
 
     return () => {
+      cancelled = true;
       clearTimeout(handshake);
+      clearTimeout(retryTimer);
       if (pollTimer) clearInterval(pollTimer);
-      source.removeEventListener('connected', onConnected);
-      source.removeEventListener('account-frozen', onFrozen);
-      source.removeEventListener('account-unfrozen', onUnfrozen);
-      source.removeEventListener('ledger-changed', onChange);
-      source.removeEventListener('session-changed', onChange);
-      source.removeEventListener('partner-joined', onChange);
-      source.close();
+      source?.close();
     };
   }, [status, loadAll]);
 
-  // A phone that was backgrounded for an hour may have missed events entirely - the socket
-  // dies quietly when the OS suspends the tab. Re-syncing on resume is what keeps the two
-  // partners' screens honest after a commute.
+  // A phone that was backgrounded may have missed events entirely. Re-sync on resume.
   useEffect(() => {
     if (status !== 'ready') return;
     const onVisible = () => {
@@ -310,46 +350,51 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
   }, [status, loadAll]);
 
-  // Offline is a state to leave as soon as possible, not one to sit in until the next poll.
-  // navigator.onLine firing is only a hint that something changed - loadAll is what actually
-  // decides, by trying, and it falls straight back to the snapshot if the network lied.
   useEffect(() => {
     if (!offline || status !== 'ready') return;
     return onConnectivityChange(() => void loadAll(true));
   }, [offline, status, loadAll]);
 
-  const register = useCallback(
-    async (input: RegisterInput) => {
-      const res = await api<{ token: string }>('/auth/register', { method: 'POST', body: input });
+  /// Every way of signing in ends here: this device forgets whoever was on it, keeps the new
+  /// session, and opens the app.
+  const accept = useCallback(
+    async (res: SignedIn, pin: string) => {
+      forgetDevice();
       setToken(res.token);
-      // A fresh device: whatever was cached belonged to whoever used it last.
-      clearOfflineData();
-      void savePinVerifier(input.pin);
+      void savePinVerifier(pin);
       if (await loadAll()) setStatus('ready');
     },
     [loadAll],
   );
 
-  const login = useCallback(
-    async (input: { groupCode: string; phone: string; pin: string }) => {
-      const res = await api<{ token: string }>('/auth/login', { method: 'POST', body: input });
-      setToken(res.token);
-      clearOfflineData();
-      void savePinVerifier(input.pin);
-      if (await loadAll()) setStatus('ready');
+  const register = useCallback(
+    async (input: RegisterInput) => {
+      await accept(await api<SignedIn>('/auth/register', { method: 'POST', body: input }), input.pin);
     },
-    [loadAll],
+    [accept],
+  );
+
+  const signIn = useCallback(
+    async (input: SignInInput) => {
+      await accept(await api<SignedIn>('/auth/login', { method: 'POST', body: input }), input.pin);
+    },
+    [accept],
   );
 
   const unlock = useCallback(
     async (pin: string) => {
       try {
-        // The server is the authority whenever it can be reached: it holds the real PIN hash
-        // and it rate-limits. An unlock the client decided on its own would not be a lock.
         await api('/account/unlock', { method: 'POST', body: { pin } });
       } catch (err) {
-        // Only a network failure falls back. A 401 from the server is a wrong PIN and must
-        // stay wrong - checking again locally could only ever overrule a correct rejection.
+        // A session that has ended (signed out elsewhere, PIN changed on another device, out of PIN
+        // attempts) cannot be unlocked: back to signing in.
+        if (err instanceof ApiError && err.status === 401 && err.code !== 'INVALID_PIN') {
+          setToken(null);
+          forgetDevice();
+          setStatus('signed-out');
+          return;
+        }
+        // Only a network failure falls back. A 401 from the server is a wrong PIN and must stay wrong.
         if (!(err instanceof ApiError && err.status === 0)) throw err;
 
         const snap = loadSnapshot<Bootstrap>();
@@ -364,13 +409,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         if (result === 'wrong-pin') throw new ApiError(0, 'Incorrect PIN.');
 
-        // loadAll will fail the same way this did and fall through to the snapshot, which
-        // keeps the offline entry path identical to the offline refresh path.
         if (await loadAll()) setStatus('ready');
         return;
       }
 
-      // Recorded only after the server agreed, so it can never disagree with the real PIN.
       void savePinVerifier(pin);
       if (await loadAll()) setStatus('ready');
     },
@@ -378,13 +420,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const lock = useCallback(() => {
-    // Every figure is dropped from memory, not just hidden behind a route.
     setMe(null);
     setOverview(null);
     setTransactions([]);
     setPendingApproval(null);
     setStatus('locked');
   }, []);
+
+  // Exporting or backing up the books needs the PIN entered recently (REAUTH_REQUIRED). Locking the
+  // app asks for it; unlocking records it on the server, and the export can then be run again.
+  useEffect(() => {
+    setReauthHandler(async () => {
+      lock();
+      throw new ApiError(401, 'Enter your PIN to unlock, then try again.', 'REAUTH_REQUIRED');
+    });
+    return () => setReauthHandler(null);
+  }, [lock]);
 
   const logout = useCallback(async () => {
     try {
@@ -393,9 +444,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // A revoke that fails (offline, expired) must still clear this device.
     }
     setToken(null);
-    // The figures and the PIN verifier are this partner's; the next person to sign in on this
-    // phone must not be able to unlock into them.
-    clearOfflineData();
+    forgetDevice();
     setMe(null);
     setOverview(null);
     setTransactions([]);
@@ -405,29 +454,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setStatus('signed-out');
   }, []);
 
-  // Both of these return as soon as the WRITE is durable, not once every figure on every
-  // screen has been re-fetched. The row is applied locally straight away so the ledger is
-  // correct the instant the screen appears, and the authoritative totals land a moment later
-  // from the background reconcile. Waiting for that round trip before letting go of the form
-  // was most of the delay after tapping Save.
-  /// Asks the server whether the freeze has been lifted. loadAll already routes a 423 back to
-  /// the frozen state and a success into a normal load, so this is just "try again".
   const retryFrozen = useCallback(async () => {
     if (!getToken()) {
       setStatus('signed-out');
       return;
     }
-    // loadAll routes a 423 straight back to 'frozen', so only a genuine success lifts it.
     if (await loadAll(true)) setStatus('ready');
   }, [loadAll]);
 
-  /// Why writes are refused rather than queued.
-  ///
-  /// This ledger has two authors. A queued entry would be replayed later against a state that
-  /// had moved on - the other partner may have settled the session, started a fresh one, or
-  /// entered the same expense from their own phone. Replaying blindly invents figures neither
-  /// of them entered, and in an app whose whole purpose is agreeing on money, quietly wrong
-  /// is far worse than plainly unavailable. Offline is read-only, and says so.
+  /// Writes are refused rather than queued while offline: this ledger has two authors, and a
+  /// queued entry replayed later would land against a state that had moved on.
   const refuseOffline = useCallback(() => {
     if (offline) {
       throw new ApiError(0, 'You are offline. Reconnect to save - your ledger is shown as of the last sync.');
@@ -435,31 +471,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [offline]);
 
   const addTransaction = useCallback(
-    async (input: NewTransaction) => {
+    async (input: NewTransaction, idempotencyKey: string) => {
       refuseOffline();
       const { transaction } = await api<{ transaction: Transaction }>('/transactions', {
         method: 'POST',
         body: input,
+        idempotencyKey,
       });
-      setTransactions((prev) => [transaction, ...prev]);
+      // A replayed response returns the same entry; never show it twice.
+      setTransactions((prev) => [transaction, ...prev.filter((txn) => txn.id !== transaction.id)]);
       void loadAll(true);
     },
     [loadAll, refuseOffline],
   );
 
   const updateTransaction = useCallback(
-    async (id: string, input: TransactionEdit) => {
+    async (id: string, input: TransactionEdit, idempotencyKey: string) => {
       refuseOffline();
       const res = await api<{ applied: boolean; transaction?: Transaction; approvalId?: string }>(
         `/transactions/${id}`,
-        { method: 'PATCH', body: input },
+        { method: 'PATCH', body: input, idempotencyKey },
       );
       if (res.applied && res.transaction) {
         const saved = res.transaction;
         setTransactions((prev) => prev.map((txn) => (txn.id === id ? saved : txn)));
       }
-      // Whether applied directly or turned into a pending approval, the figures (or the
-      // approval banner) need to reflect it right away.
       void loadAll(true);
       return { applied: res.applied };
     },
@@ -467,14 +503,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const deleteTransaction = useCallback(
-    async (id: string) => {
+    async (id: string, idempotencyKey: string) => {
       refuseOffline();
-      await api(`/transactions/${id}`, { method: 'DELETE' });
-      setTransactions((prev) => prev.filter((txn) => txn.id !== id));
+      const res = await api<{ applied?: boolean }>(`/transactions/${id}`, { method: 'DELETE', idempotencyKey });
+      const applied = res.applied !== false;
+      if (applied) setTransactions((prev) => prev.filter((txn) => txn.id !== id));
       void loadAll(true);
+      return { applied };
     },
     [loadAll, refuseOffline],
   );
+
+  // Stable across renders. It used to be an inline arrow in the memo below, so every change of app
+  // state handed consumers a new function - and the sync engine, which depends on it, was torn
+  // down and rebuilt (and drained immediately) each time.
+  const refresh = useCallback(async () => {
+    await loadAll();
+  }, [loadAll]);
 
   const value = useMemo<AppState>(
     () => ({
@@ -487,24 +532,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
       error,
       offline,
       lastSyncedAt,
+      individualEventCount,
       register,
-      login,
+      signIn,
       unlock,
       lock,
       logout,
-      // Callers of `refresh` only care that it finished, not whether it loaded - the states
-      // that a failure implies (signed out, frozen) are set by loadAll itself.
-      refresh: async () => {
-        await loadAll();
-      },
+      refresh,
       retryFrozen,
       addTransaction,
       updateTransaction,
       deleteTransaction,
     }),
     [
-      status, me, overview, transactions, pendingApproval, loading, error, offline, lastSyncedAt,
-      register, login, unlock, lock, logout, loadAll, retryFrozen, addTransaction, updateTransaction,
+      status, me, overview, transactions, pendingApproval, loading, error, offline, lastSyncedAt, individualEventCount,
+      register, signIn, unlock, lock, logout, refresh, retryFrozen, addTransaction, updateTransaction,
       deleteTransaction,
     ],
   );

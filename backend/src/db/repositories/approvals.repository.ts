@@ -16,12 +16,22 @@ export function findByIdAndGroup(
 export function create(
   data: {
     groupId: string;
-    kind: 'close_session' | 'amend_settlement' | 'mark_paid' | 'edit_transaction';
+    kind:
+      | 'close_session'
+      | 'amend_settlement'
+      | 'mark_paid'
+      | 'unmark_paid'
+      | 'edit_transaction'
+      | 'delete_transaction'
+      | 'correct_transaction';
     requestedById: string;
     payload: Prisma.InputJsonValue;
     sessionId?: string | null;
     settlementId?: string | null;
     transactionId?: string | null;
+    boundVersion?: number | null;
+    boundDigest?: string | null;
+    reason?: string | null;
   },
   client: DbClient = prisma,
 ): Promise<LedgerApproval> {
@@ -33,7 +43,7 @@ export function create(
 /// zero rows and the caller can tell.
 export async function decide(
   id: string,
-  status: 'approved' | 'rejected' | 'cancelled',
+  status: 'approved' | 'rejected' | 'cancelled' | 'superseded',
   decidedById: string,
   client: DbClient = prisma,
 ): Promise<boolean> {
